@@ -474,72 +474,97 @@ impl Drop for Player {
     }
 }
 
+fn render_audio(s: &Arc<Shared>, step: f64, frac: &mut f64, cur: &mut [f32; 2], next: &mut [f32; 2], info: &cpal::OutputCallbackInfo, frames: usize, mut write: impl FnMut(usize, [f32; 2])) {
+    if !s.playing.load(Relaxed) {
+        return;
+    }
+    let Ok(mut q) = s.queue.lock() else { return };
+    let mut used = 0usize;
+    let mut peak = [0f32; 2];
+    for idx in 0..frames {
+        *frac += step;
+        while *frac >= 1.0 {
+            *frac -= 1.0;
+            *cur = *next;
+            let Some(v) = q.pop_front() else { break };
+            *next = v;
+            used += 1;
+        }
+        let out = [cur[0] + (next[0] - cur[0]) * *frac as f32, cur[1] + (next[1] - cur[1]) * *frac as f32];
+        peak[0] = peak[0].max(out[0].abs());
+        peak[1] = peak[1].max(out[1].abs());
+        write(idx, out);
+    }
+    drop(q);
+    if used > 0
+        && let Ok(mut c) = s.clock.lock()
+    {
+        let t = info.timestamp();
+        let delay = t.playback.checked_duration_since(t.callback).unwrap_or_default().min(Duration::from_millis(400));
+        if !c.running {
+            c.pos -= delay.as_secs_f64() * SAMPLE_RATE as f64;
+            c.running = true;
+            c.at = Instant::now();
+        } else {
+            let now = c.pos + c.at.elapsed().as_secs_f64() * SAMPLE_RATE as f64;
+            let played = c.pos + used as f64;
+            c.pos = if (now - played).abs() > 2400.0 { played } else { now + (played - now) * 0.1 };
+            c.at = Instant::now();
+        }
+    }
+    for i in 0..2 {
+        let old = f32::from_bits(s.level[i].load(Relaxed));
+        s.level[i].store(peak[i].max(old * 0.85).to_bits(), Relaxed);
+    }
+}
+
 fn open(s: Arc<Shared>) -> Result<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let dev = cpal::default_host().default_output_device().ok_or_else(|| anyhow!("Tidak ada perangkat suara"))?;
     let cfg = dev.default_output_config()?;
-    if cfg.sample_format() != cpal::SampleFormat::F32 {
-        bail!("Format suara perangkat tidak didukung");
-    }
     let (rate, ch) = (cfg.sample_rate() as f64, cfg.channels() as usize);
     let step = SAMPLE_RATE as f64 / rate;
     let (mut frac, mut cur, mut next) = (1.0f64, [0f32; 2], [0f32; 2]);
-    let stream = dev.build_output_stream(
-        cfg.config(),
-        move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
-            out.fill(0.0);
-            if !s.playing.load(Relaxed) {
-                return;
-            }
-            let Ok(mut q) = s.queue.lock() else { return };
-            let mut used = 0usize;
-            let mut peak = [0f32; 2];
-            for o in out.chunks_mut(ch) {
-                frac += step;
-                while frac >= 1.0 {
-                    frac -= 1.0;
-                    cur = next;
-                    let Some(v) = q.pop_front() else { break };
-                    next = v;
-                    used += 1;
-                }
-                for i in 0..2 {
-                    let v = cur[i] + (next[i] - cur[i]) * frac as f32;
-                    peak[i] = peak[i].max(v.abs());
+    let stream = match cfg.sample_format() {
+        cpal::SampleFormat::F32 => dev.build_output_stream(
+            cfg.config(),
+            move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                out.fill(0.0);
+                let frames = out.len() / ch.max(1);
+                render_audio(&s, step, &mut frac, &mut cur, &mut next, info, frames, |idx, v| {
+                    let o = &mut out[idx * ch..(idx + 1) * ch];
                     if ch == 1 {
-                        o[0] += v * 0.5;
-                    } else {
-                        o[i] = v;
+                        o[0] = (v[0] + v[1]) * 0.5;
+                    } else if ch >= 2 {
+                        o[0] = v[0];
+                        o[1] = v[1];
                     }
-                }
-            }
-            drop(q);
-            if used > 0
-                && let Ok(mut c) = s.clock.lock()
-            {
-                let t = info.timestamp();
-                let delay = t.playback.checked_duration_since(t.callback).unwrap_or_default().min(Duration::from_millis(400));
-                if !c.running {
-                    // Sampel pertama baru terdengar setelah jeda perangkat.
-                    c.pos -= delay.as_secs_f64() * SAMPLE_RATE as f64;
-                    c.running = true;
-                    c.at = Instant::now();
-                } else {
-                    let now = c.pos + c.at.elapsed().as_secs_f64() * SAMPLE_RATE as f64;
-                    let played = c.pos + used as f64;
-                    // Ikuti jam perangkat, tetapi haluskan getaran waktunya.
-                    c.pos = if (now - played).abs() > 2400.0 { played } else { now + (played - now) * 0.1 };
-                    c.at = Instant::now();
-                }
-            }
-            for i in 0..2 {
-                let old = f32::from_bits(s.level[i].load(Relaxed));
-                s.level[i].store(peak[i].max(old * 0.85).to_bits(), Relaxed);
-            }
-        },
-        |_| {},
-        None,
-    )?;
+                });
+            },
+            |_| {},
+            None,
+        )?,
+        cpal::SampleFormat::I16 => dev.build_output_stream(
+            cfg.config(),
+            move |out: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                out.fill(0);
+                let frames = out.len() / ch.max(1);
+                render_audio(&s, step, &mut frac, &mut cur, &mut next, info, frames, |idx, v| {
+                    let o = &mut out[idx * ch..(idx + 1) * ch];
+                    let to = |x: f32| (x.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    if ch == 1 {
+                        o[0] = to((v[0] + v[1]) * 0.5);
+                    } else if ch >= 2 {
+                        o[0] = to(v[0]);
+                        o[1] = to(v[1]);
+                    }
+                });
+            },
+            |_| {},
+            None,
+        )?,
+        _ => bail!("Format suara perangkat tidak didukung"),
+    };
     stream.play()?;
     Ok(stream)
 }

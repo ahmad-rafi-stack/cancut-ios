@@ -1,0 +1,345 @@
+// Jembatan Objective-C (ARC) untuk CanCut iOS (deployment target iOS 15.0+).
+// Tahap 1A: sandbox paths, safe area + keyboard virtual, clipboard, share sheet,
+// AVAudioSession, idle timer, memory warning, dan log/alert.
+#import <AVFoundation/AVFoundation.h>
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#include <string.h>
+
+extern void cancut_ios_kabar(const char *jenis, const char *isi);
+extern void cancut_ios_memory_warning(void);
+
+static CGFloat g_kb_height = 0.0;
+static BOOL g_observers_ready = NO;
+
+static void run_main(dispatch_block_t block) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
+static UIWindow *active_window(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) {
+        return nil;
+    }
+    UIWindow *fallback = nil;
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            if (w.isKeyWindow) {
+                return w;
+            }
+            if (!fallback && !w.hidden) {
+                fallback = w;
+            }
+        }
+    }
+    return fallback;
+}
+
+static UIViewController *top_view_controller(void) {
+    UIWindow *w = active_window();
+    UIViewController *vc = w.rootViewController;
+    while (vc.presentedViewController) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+static void send_edges(CGFloat kbHeight) {
+    g_kb_height = kbHeight;
+    UIWindow *w = active_window();
+    if (!w) {
+        return;
+    }
+    UIEdgeInsets s = w.safeAreaInsets;
+    CGFloat bottom = MAX(s.bottom, kbHeight);
+    NSString *msg = [NSString stringWithFormat:@"%.2f,%.2f,%.2f,%.2f", s.left, s.top, s.right, bottom];
+    cancut_ios_kabar("tepi", msg.UTF8String);
+}
+
+// ---------- Penangkap papan ketik tersembunyi (UIKeyInput) ----------
+
+@interface CanCutKeySink : UIView <UIKeyInput, UITextInputTraits>
+@property (nonatomic, strong) UIToolbar *bar;
+@end
+
+@implementation CanCutKeySink
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.hidden = YES;
+        self.userInteractionEnabled = NO;
+        UIToolbar *tb = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
+        UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+        UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithTitle:@"Selesai" style:UIBarButtonItemStyleDone target:self action:@selector(dismissKeyboard)];
+        tb.items = @[ flex, done ];
+        [tb sizeToFit];
+        self.bar = tb;
+    }
+    return self;
+}
+
+- (void)dismissKeyboard {
+    [self resignFirstResponder];
+}
+
+- (UIView *)inputAccessoryView {
+    return self.bar;
+}
+
+- (BOOL)canBecomeFirstResponder {
+    return YES;
+}
+
+- (BOOL)hasText {
+    return YES;
+}
+
+- (void)insertText:(NSString *)text {
+    if (!text || text.length == 0) {
+        return;
+    }
+    if ([text isEqualToString:@"\n"]) {
+        cancut_ios_kabar("masuk", "");
+    } else {
+        cancut_ios_kabar("ketik", text.UTF8String);
+    }
+}
+
+- (void)deleteBackward {
+    cancut_ios_kabar("hapus", "1");
+}
+
+- (UITextAutocorrectionType)autocorrectionType {
+    return UITextAutocorrectionTypeDefault;
+}
+
+@end
+
+static CanCutKeySink *g_sink = nil;
+
+static CanCutKeySink *ensure_sink(void) {
+    UIViewController *vc = top_view_controller();
+    if (!vc || !vc.view) {
+        return nil;
+    }
+    if (!g_sink) {
+        g_sink = [[CanCutKeySink alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
+    }
+    if (g_sink.superview != vc.view) {
+        [g_sink removeFromSuperview];
+        [vc.view addSubview:g_sink];
+    }
+    return g_sink;
+}
+
+// ---------- Pengamat sistem ----------
+
+@interface CanCutObserver : NSObject
+@end
+
+@implementation CanCutObserver
+
+- (void)onMemoryWarning:(NSNotification *)note {
+    (void)note;
+    cancut_ios_memory_warning();
+}
+
+- (void)onKeyboardChange:(NSNotification *)note {
+    NSDictionary *info = note.userInfo;
+    CGRect endFrame = [info[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    UIWindow *w = active_window();
+    if (!w) {
+        return;
+    }
+    CGRect inWin = [w convertRect:endFrame fromView:nil];
+    CGFloat kb = MAX(0.0, CGRectGetHeight(w.bounds) - CGRectGetMinY(inWin));
+    send_edges(kb);
+}
+
+- (void)onKeyboardHide:(NSNotification *)note {
+    (void)note;
+    send_edges(0.0);
+}
+
+- (void)onLayoutSignal:(NSNotification *)note {
+    (void)note;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        send_edges(g_kb_height);
+    });
+}
+
+@end
+
+static CanCutObserver *g_observer = nil;
+
+static void configure_audio_session(void) {
+    NSError *err = nil;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:0 error:&err];
+    if (err) {
+        NSLog(@"[CanCut] AVAudioSession setCategory error: %@", err.localizedDescription);
+        err = nil;
+    }
+    [session setActive:YES error:&err];
+    if (err) {
+        NSLog(@"[CanCut] AVAudioSession setActive error: %@", err.localizedDescription);
+    }
+}
+
+void cancut_ios_early_init(void) {
+    configure_audio_session();
+    if (!g_observers_ready) {
+        g_observers_ready = YES;
+        g_observer = [CanCutObserver new];
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:g_observer selector:@selector(onMemoryWarning:) name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onKeyboardChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onKeyboardHide:) name:UIKeyboardWillHideNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onLayoutSignal:) name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onLayoutSignal:) name:UIDeviceOrientationDidChangeNotification object:nil];
+    }
+}
+
+// ---------- Fungsi C FFI yang dipanggil dari src/sistem/ios.rs ----------
+
+size_t cancut_ios_dirs(char *buf, size_t cap) {
+    @autoreleasepool {
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSHomeDirectory();
+        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+        NSString *tmp = NSTemporaryDirectory() ?: caches;
+        NSString *res = [NSBundle mainBundle].resourcePath ?: docs;
+        NSString *joined = [NSString stringWithFormat:@"%@\n%@\n%@\n%@", docs, caches, tmp, res];
+        const char *utf8 = joined.UTF8String;
+        size_t len = strlen(utf8);
+        if (len >= cap) {
+            len = cap > 0 ? cap - 1 : 0;
+        }
+        if (len > 0) {
+            memcpy(buf, utf8, len);
+        }
+        if (cap > 0) {
+            buf[len] = '\0';
+        }
+        return len;
+    }
+}
+
+void cancut_ios_pick(const char *kind, int many) {
+    (void)kind;
+    (void)many;
+    // Tahap 1B akan membuka PHPickerViewController di sini.
+    cancut_ios_kabar("gagal", "Impor galeri (PHPicker) akan diaktifkan di Tahap 1B.");
+}
+
+void cancut_ios_share(const char *path) {
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    NSString *p = [NSString stringWithUTF8String:path];
+    run_main(^{
+        UIViewController *vc = top_view_controller();
+        if (!vc) {
+            return;
+        }
+        NSURL *url = [NSURL fileURLWithPath:p];
+        UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[ url ] applicationActivities:nil];
+        avc.popoverPresentationController.sourceView = vc.view;
+        avc.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(vc.view.bounds), CGRectGetMidY(vc.view.bounds), 1, 1);
+        [vc presentViewController:avc animated:YES completion:nil];
+    });
+}
+
+int cancut_ios_browse(const char *url) {
+    if (!url || url[0] == '\0') {
+        return 0;
+    }
+    NSString *s = [NSString stringWithUTF8String:url];
+    NSURL *u = [NSURL URLWithString:s];
+    if (!u) {
+        return 0;
+    }
+    run_main(^{
+        [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+    });
+    return 1;
+}
+
+void cancut_ios_keyboard(int show) {
+    run_main(^{
+        if (show) {
+            CanCutKeySink *sink = ensure_sink();
+            if (sink && !sink.isFirstResponder) {
+                [sink becomeFirstResponder];
+            }
+        } else if (g_sink && g_sink.isFirstResponder) {
+            [g_sink resignFirstResponder];
+        }
+    });
+}
+
+void cancut_ios_copy(const char *text) {
+    if (!text) {
+        return;
+    }
+    NSString *s = [NSString stringWithUTF8String:text];
+    run_main(^{
+        [UIPasteboard generalPasteboard].string = s;
+    });
+}
+
+void cancut_ios_busy(int on) {
+    run_main(^{
+        [UIApplication sharedApplication].idleTimerDisabled = (on != 0);
+    });
+}
+
+void cancut_ios_light_bars(int light) {
+    (void)light;
+    run_main(^{
+        UIViewController *vc = top_view_controller();
+        if (vc) {
+            [vc setNeedsStatusBarAppearanceUpdate];
+        }
+        send_edges(g_kb_height);
+    });
+}
+
+void cancut_ios_fullscreen(int on, int wide) {
+    (void)on;
+    (void)wide;
+    run_main(^{
+        UIViewController *vc = top_view_controller();
+        if (vc) {
+            [vc setNeedsStatusBarAppearanceUpdate];
+        }
+    });
+}
+
+void cancut_ios_log(const char *text) {
+    if (!text) {
+        return;
+    }
+    NSLog(@"[CanCut] %s", text);
+}
+
+void cancut_ios_alert(const char *text) {
+    NSString *msg = text ? [NSString stringWithUTF8String:text] : @"Terjadi galat.";
+    run_main(^{
+        UIViewController *vc = top_view_controller();
+        if (!vc) {
+            return;
+        }
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"CanCut" message:msg preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"Tutup" style:UIAlertActionStyleDefault handler:nil]];
+        [vc presentViewController:ac animated:YES completion:nil];
+    });
+}

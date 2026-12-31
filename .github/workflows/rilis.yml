@@ -1,11 +1,7 @@
-# Setiap push ke cabang utama menjadi versi baru: installer Windows dan APK dibuat, ditandatangani,
-# lalu diterbitkan. CanCut yang sudah terpasang mengambilnya sendiri dari rilis terbaru.
-# Penyiapan sekali: jalankan "Kirim ke GitHub.cmd" di folder ini, atau baca README.md.
+# Workflow rilis bawaan upstream (Windows & Android). Trigger push otomatis dinonaktifkan
+# untuk fork porting iOS agar tidak gagal karena secret rilis upstream tidak dipasang.
 name: Rilis CanCut
 on:
-  push:
-    branches: [main, master]
-    paths-ignore: ["README.md"]
   workflow_dispatch:
 permissions:
   contents: read

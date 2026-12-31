@@ -1,11 +1,21 @@
 //! Ubah format dan perkecil file tanpa membuka proyek. File asli hanya dibaca.
+#[cfg(not(target_os = "ios"))]
 use crate::export::{Progress, free_bytes, human};
+#[cfg(target_os = "ios")]
+use crate::export::Progress;
+#[cfg(not(target_os = "ios"))]
 use crate::media::{probe, spawn, tail, tool, video_filter};
+#[cfg(not(target_os = "ios"))]
 use crate::model::*;
+#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "ios")]
+use anyhow::{Result, bail};
+#[cfg(not(target_os = "ios"))]
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(not(target_os = "ios"))]
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Bentuk hasil: akhiran file, nama, dan apakah berisi gambar.
@@ -73,24 +83,29 @@ impl Format {
 
 /// Format yang benar-benar bisa dibuat FFmpeg di perangkat ini.
 pub fn usable() -> &'static [Format] {
-    static V: std::sync::LazyLock<Vec<Format>> = std::sync::LazyLock::new(|| {
-        let v = tool("ffmpeg").ok().and_then(|mut c| c.args(["-hide_banner", "-encoders"]).output().ok()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let has = |n: &str| v.lines().any(|l| l.split_whitespace().nth(1) == Some(n));
-        let needs = |f: &Format| -> &[&str] {
-            match f {
-                Format::Mp4 | Format::Mov | Format::Mkv => &["libx264", "aac"],
-                Format::Mp4Hevc => &["libx265", "aac"],
-                Format::Webm => &["libvpx-vp9", "libopus"],
-                Format::Gif => &["gif"],
-                Format::Mp3 => &["libmp3lame"],
-                Format::M4a => &["aac"],
-                Format::Wav => &["pcm_s16le"],
-                Format::Flac => &["flac"],
-            }
-        };
-        Format::ALL.into_iter().filter(|f| needs(f).iter().all(|n| has(n))).collect()
-    });
-    &V
+    #[cfg(target_os = "ios")]
+    return &[];
+    #[cfg(not(target_os = "ios"))]
+    {
+        static V: std::sync::LazyLock<Vec<Format>> = std::sync::LazyLock::new(|| {
+            let v = tool("ffmpeg").ok().and_then(|mut c| c.args(["-hide_banner", "-encoders"]).output().ok()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            let has = |n: &str| v.lines().any(|l| l.split_whitespace().nth(1) == Some(n));
+            let needs = |f: &Format| -> &[&str] {
+                match f {
+                    Format::Mp4 | Format::Mov | Format::Mkv => &["libx264", "aac"],
+                    Format::Mp4Hevc => &["libx265", "aac"],
+                    Format::Webm => &["libvpx-vp9", "libopus"],
+                    Format::Gif => &["gif"],
+                    Format::Mp3 => &["libmp3lame"],
+                    Format::M4a => &["aac"],
+                    Format::Wav => &["pcm_s16le"],
+                    Format::Flac => &["flac"],
+                }
+            };
+            Format::ALL.into_iter().filter(|f| needs(f).iter().all(|n| has(n))).collect()
+        });
+        &V
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +131,7 @@ pub fn target(input: &Path, dir: &Path, f: Format) -> PathBuf {
 }
 
 /// Sisi pendek yang masih enak dilihat pada laju data ini.
+#[cfg(not(target_os = "ios"))]
 fn fit_short(m: &Media, kbps: f64) -> u32 {
     let own = m.width.min(m.height);
     let fps = m.fps.clamp(1.0, 60.0);
@@ -125,6 +141,12 @@ fn fit_short(m: &Media, kbps: f64) -> u32 {
     [2160, 1440, 1080, 720, 540, 480, 360, 240, 144].into_iter().find(|s| *s <= own && *s as f64 <= best * 1.05).unwrap_or(own.min(144))
 }
 
+#[cfg(target_os = "ios")]
+pub fn convert(_: &Path, _: &Path, _: &Job, _: &Progress) -> Result<PathBuf> {
+    bail!("Ubah format / perkecil video belum tersedia di iOS Tahap 1")
+}
+
+#[cfg(not(target_os = "ios"))]
 pub fn convert(input: &Path, out: &Path, j: &Job, pr: &Progress) -> Result<PathBuf> {
     let m = probe(input)?;
     if m.kind == MediaKind::Image {
@@ -158,6 +180,7 @@ pub fn convert(input: &Path, out: &Path, j: &Job, pr: &Progress) -> Result<PathB
     Ok(out.to_path_buf())
 }
 
+#[cfg(not(target_os = "ios"))]
 fn attempts(input: &Path, m: &Media, part: &Path, log: &Path, j: &Job, pr: &Progress) -> Result<()> {
     let sec = secs(m.duration).max(0.1);
     let Some(limit) = j.limit else { return once(input, m, part, log, j, None, pr) };
@@ -182,6 +205,7 @@ fn attempts(input: &Path, m: &Media, part: &Path, log: &Path, j: &Job, pr: &Prog
 }
 
 /// Satu kali pengodean; `total` = laju data semuanya (kbps).
+#[cfg(not(target_os = "ios"))]
 fn once(input: &Path, m: &Media, part: &Path, log: &Path, j: &Job, total: Option<f64>, pr: &Progress) -> Result<()> {
     let f = j.format;
     let source = || -> Result<Command> {
@@ -278,6 +302,7 @@ fn once(input: &Path, m: &Media, part: &Path, log: &Path, j: &Job, total: Option
 }
 
 /// Jalankan sambil membaca kemajuannya; bisa dibatalkan.
+#[cfg(not(target_os = "ios"))]
 fn watch(c: Command, m: &Media, pr: &Progress, from: f64, part: f64) -> Result<()> {
     pr.total.store(1000, Relaxed);
     let mut r = spawn(c, false, true)?;

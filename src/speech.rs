@@ -1,13 +1,25 @@
 //! Subtitle otomatis lokal dengan whisper.cpp. Suara tidak pernah keluar dari komputer.
+#[cfg(not(target_os = "ios"))]
 use crate::media::{Asset, Job, Library, spawn, tail, tool};
+#[cfg(target_os = "ios")]
+use crate::media::{Asset, Job, Library};
 use crate::model::*;
+#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "ios")]
+use anyhow::{Result, anyhow, bail};
+#[cfg(not(target_os = "ios"))]
 use std::io::{BufRead, BufReader};
+#[cfg(not(target_os = "ios"))]
 use std::path::Path;
+#[cfg(not(target_os = "ios"))]
 use std::process::Command;
 use std::sync::Arc;
 
 pub fn available() -> bool {
+    if cfg!(target_os = "ios") {
+        return false;
+    }
     crate::tools::program("whisper", "whisper-cli").is_some()
 }
 
@@ -26,6 +38,7 @@ pub const LANGUAGES: [(&str, &str); 100] = [
 ];
 
 /// Siapkan model suara; diunduh bila pengguna baru pertama memakainya.
+#[cfg(not(target_os = "ios"))]
 fn model(j: &Job, id: &str) -> Result<std::path::PathBuf> {
     if let Some(m) = crate::tools::speech_model(id)
         && crate::tools::speech_model_path(m.id).is_none()
@@ -35,6 +48,7 @@ fn model(j: &Job, id: &str) -> Result<std::path::PathBuf> {
     crate::tools::speech_model_path(id).ok_or_else(|| anyhow!("Model suara belum ada"))
 }
 /// Dengarkan sebuah WAV 16 kHz; hasilnya JSON dari whisper.cpp.
+#[cfg(not(target_os = "ios"))]
 fn listen(l: &Library, wav: &Path, mp: &Path, lang: &str, extra: &[&str], length: f64, j: &Job) -> Result<String> {
     let exe = crate::tools::program("whisper", "whisper-cli").ok_or_else(|| anyhow!("Mesin subtitle tidak ditemukan. Pasang ulang CanCut."))?;
     let base = l.dir.join(format!("dengar-{}", crate::store::new_id()));
@@ -68,6 +82,7 @@ fn listen(l: &Library, wav: &Path, mp: &Path, lang: &str, extra: &[&str], length
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
 /// Suara satu media sebagai WAV 16 kHz untuk didengarkan.
+#[cfg(not(target_os = "ios"))]
 fn voice(l: &Library, a: &Asset, name: &str) -> Result<std::path::PathBuf> {
     let wav = l.file(&a.key, name);
     let out = tool("ffmpeg")?.args(["-v", "error", "-y", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i"]).arg(l.file(&a.key, "pcm")).args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"]).arg(&wav).output()?;
@@ -77,6 +92,20 @@ fn voice(l: &Library, a: &Asset, name: &str) -> Result<std::path::PathBuf> {
     Ok(wav)
 }
 
+#[cfg(target_os = "ios")]
+pub fn transcribe(lib: &Arc<Library>, a: &Arc<Asset>, _: &str, _: &str) {
+    lib.job(a, "transcript", format!("Transkrip {}", a.media.name), |_, _, _| bail!("Subtitle otomatis lokal (whisper) belum tersedia di iOS Tahap 1"));
+}
+#[cfg(target_os = "ios")]
+pub fn words(lib: &Arc<Library>, a: &Arc<Asset>, _: &str, _: &str) {
+    lib.job(a, "words", format!("Mencari kata pengisi di {}", a.media.name), |_, _, _| bail!("Pencarian kata pengisi (whisper) belum tersedia di iOS Tahap 1"));
+}
+#[cfg(target_os = "ios")]
+pub fn lyrics(_: &Arc<Library>, _: &Media, _: (Ticks, Ticks), _: &str, _: &str, _: &Job) -> Result<Vec<(Ticks, Ticks, String)>> {
+    bail!("Pengenalan lirik (whisper) belum tersedia di iOS Tahap 1")
+}
+
+#[cfg(not(target_os = "ios"))]
 pub fn transcribe(lib: &Arc<Library>, a: &Arc<Asset>, id: &str, lang: &str) {
     let (id, lang) = (id.to_string(), lang.to_string());
     lib.job(a, "transcript", format!("Transkrip {}", a.media.name), move |l, a, j| {
@@ -96,6 +125,7 @@ pub fn transcribe(lib: &Arc<Library>, a: &Arc<Asset>, id: &str, lang: &str) {
 }
 
 /// Dengarkan kata demi kata, termasuk bunyi ragu seperti "eee" dan "um".
+#[cfg(not(target_os = "ios"))]
 pub fn words(lib: &Arc<Library>, a: &Arc<Asset>, id: &str, lang: &str) {
     let (id, lang) = (id.to_string(), lang.to_string());
     lib.job(a, "words", format!("Mencari kata pengisi di {}", a.media.name), move |l, a, j| {
@@ -115,6 +145,7 @@ pub fn words(lib: &Arc<Library>, a: &Arc<Asset>, id: &str, lang: &str) {
 }
 
 /// Lirik sebuah lagu: vokalnya ditonjolkan dulu, lalu didengarkan. Waktu dihitung dari awal rentang.
+#[cfg(not(target_os = "ios"))]
 pub fn lyrics(l: &Arc<Library>, m: &Media, range: (Ticks, Ticks), id: &str, lang: &str, j: &Job) -> Result<Vec<(Ticks, Ticks, String)>> {
     let a = l.asset(m);
     let mp = model(j, id)?;

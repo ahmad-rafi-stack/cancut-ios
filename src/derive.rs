@@ -1,12 +1,25 @@
 //! Klip olahan yang disimpan sebagai file baru: dibalik, gerak lambat halus, tanpa kedip, dan gambar diam.
 //! File asli hanya dibaca. Hasilnya ada di folder data CanCut karena proyek bergantung padanya.
+#[cfg(not(target_os = "ios"))]
 use crate::media::{Library, probe, run_stream, tool, video_filter};
+#[cfg(target_os = "ios")]
+use crate::media::{Library, probe};
 use crate::model::*;
+#[cfg(not(target_os = "ios"))]
 use anyhow::{Result, anyhow, bail};
+#[cfg(target_os = "ios")]
+use anyhow::{Result, bail};
+#[cfg(not(target_os = "ios"))]
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "ios"))]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "ios")]
+use std::path::Path;
 use std::sync::Arc;
+#[cfg(not(target_os = "ios"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+#[cfg(target_os = "ios")]
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -28,6 +41,7 @@ impl Kind {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn name(m: &Media, what: &str, range: (Ticks, Ticks), ext: &str) -> String {
     let h = Sha256::digest(format!("v2|{}|{}|{}|{what}|{range:?}", m.path, m.size, m.mtime));
     format!("{}.{ext}", h[..8].iter().map(|b| format!("{b:02x}")).collect::<String>())
@@ -35,11 +49,19 @@ fn name(m: &Media, what: &str, range: (Ticks, Ticks), ext: &str) -> String {
 fn titled(p: &Path, title: String) -> Result<Media> {
     Ok(Media { name: title, ..probe(p)? })
 }
+#[cfg(not(target_os = "ios"))]
 fn stem(m: &Media) -> &str {
     m.name.rsplit_once('.').map_or(&m.name, |x| x.0)
 }
 
 /// Olah rentang sumber satu klip. `progress` menerima 0..1.
+#[cfg(target_os = "ios")]
+pub fn make(_: &Arc<Library>, _: &Path, _: &Media, kind: Kind, _: (Ticks, Ticks), _: &AtomicBool, _: &(dyn Fn(f32) + Sync)) -> Result<Media> {
+    bail!("Fitur \"{}\" belum tersedia di iOS Tahap 1", kind.label())
+}
+
+/// Olah rentang sumber satu klip. `progress` menerima 0..1.
+#[cfg(not(target_os = "ios"))]
 pub fn make(lib: &Arc<Library>, dir: &Path, m: &Media, kind: Kind, range: (Ticks, Ticks), cancel: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Result<Media> {
     if !Path::new(&m.path).exists() {
         bail!("File media hilang: {}", m.path);
@@ -59,6 +81,7 @@ pub fn make(lib: &Arc<Library>, dir: &Path, m: &Media, kind: Kind, range: (Ticks
     titled(&out, title)
 }
 
+#[cfg(not(target_os = "ios"))]
 #[allow(clippy::too_many_arguments)]
 fn build(lib: &Arc<Library>, tmp: &Path, out: &Path, m: &Media, kind: Kind, (a, b): (Ticks, Ticks), cancel: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Result<()> {
     // Suara: diambil dari PCM yang sudah dibaca supaya rentangnya tepat per sampel.
@@ -185,6 +208,13 @@ pub fn sound(dir: &Path, id: &str, title: &str, make: impl FnOnce() -> Vec<[f32;
 }
 
 /// Simpan satu frame asli sebagai gambar untuk "gambar diam".
+#[cfg(target_os = "ios")]
+pub fn freeze(_: &Path, _: &Media, _: Ticks) -> Result<Media> {
+    bail!("Gambar diam belum tersedia di iOS Tahap 1")
+}
+
+/// Simpan satu frame asli sebagai gambar untuk "gambar diam".
+#[cfg(not(target_os = "ios"))]
 pub fn freeze(dir: &Path, m: &Media, at: Ticks) -> Result<Media> {
     std::fs::create_dir_all(dir)?;
     let title = format!("{} (gambar diam)", stem(m));

@@ -133,6 +133,17 @@ pub fn probe(path: &Path) -> Result<Media> {
     if !meta.is_file() {
         bail!("Bukan file: {}", path.display());
     }
+    #[cfg(target_os = "ios")]
+    {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Ok(f) = load_image(path, 1 << 16) {
+            let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+            return Ok(Media { id: 0, path: path.to_string_lossy().into_owned(), name, kind: MediaKind::Image, duration: 5 * TPS, width: f.w, height: f.h, fps: 0.0, has_audio: false, hdr: false, size: meta.len(), mtime, credit: String::new() });
+        }
+        bail!("Pembaca video/audio AVFoundation akan diaktifkan di Tahap 1B.");
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
     // Kamera menulis indeks video paling akhir. Selama file baru saja ditulis, tunggu sampai lengkap.
     let start = std::time::Instant::now();
     let mut head = [0; 8];
@@ -218,6 +229,7 @@ pub fn probe(path: &Path) -> Result<Media> {
         mtime,
         credit: String::new(),
     })
+    }
 }
 
 /// Filter awal bersama untuk proxy dan ekspor: laju frame tetap, HDR ke SDR, ukuran.
@@ -521,7 +533,7 @@ struct FrameCache {
     queue: Vec<(Arc<Reel>, usize)>,
     busy: std::collections::HashSet<FrameKey>,
 }
-const CACHE_BYTES: usize = 480 << 20;
+const CACHE_BYTES: usize = if cfg!(target_os = "ios") { 96 << 20 } else { 480 << 20 };
 
 pub struct Library {
     pub dir: PathBuf,
@@ -536,10 +548,10 @@ pub struct Library {
     pub generation: AtomicU64,
 }
 
-/// Sisi panjang salinan pratinjau: 960 (mode proxy) atau 1920 (mode proxy dimatikan).
-static PROXY: AtomicU32 = AtomicU32::new(960);
+/// Sisi panjang salinan pratinjau: 960 (mode proxy, 720 di iOS RAM 3 GB) atau 1920 (mode proxy dimatikan).
+static PROXY: AtomicU32 = AtomicU32::new(if cfg!(target_os = "ios") { 720 } else { 960 });
 pub fn set_proxy(light: bool) {
-    PROXY.store(if light { 960 } else { 1920 }, Relaxed);
+    PROXY.store(if light { if cfg!(target_os = "ios") { 720 } else { 960 } } else { 1920 }, Relaxed);
 }
 fn proxy_ext() -> String {
     match PROXY.load(Relaxed) {
@@ -622,14 +634,17 @@ impl Library {
         self.prepare(&a);
         a
     }
-    /// Buka ulang semua media, misalnya sesudah mode proxy diganti.
-    pub fn reload(&self) {
-        self.assets.write().unwrap().clear();
+    /// Kosongkan cache frame RGBA dari RAM (mis. saat iOS mengirim peringatan memori atau sebelum ekspor).
+    pub fn clear_frame_cache(&self) {
         let mut c = self.frames.lock().unwrap();
         c.map.clear();
         c.queue.clear();
         c.bytes = 0;
-        drop(c);
+    }
+    /// Buka ulang semua media, misalnya sesudah mode proxy diganti.
+    pub fn reload(&self) {
+        self.assets.write().unwrap().clear();
+        self.clear_frame_cache();
         self.ping();
     }
     fn load_cached(&self, a: &Asset) {
@@ -717,6 +732,13 @@ impl Library {
         }
     }
     fn make_pcm(&self, a: &Asset, j: &Job) -> Result<()> {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (a, j);
+            bail!("Ekstraksi audio AVFoundation akan diaktifkan di Tahap 1B");
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
         let (tmp, out) = (self.file(&a.key, "pcm.part"), self.file(&a.key, "pcm"));
         let mut c = tool("ffmpeg")?;
         background(&mut c).args(["-v", "error", "-i"]).arg(&a.media.path);
@@ -734,8 +756,16 @@ impl Library {
         std::fs::rename(&tmp, &out)?;
         *a.pcm.write().unwrap() = Some(Arc::new(Pcm::open(&out)?));
         Ok(())
+        }
     }
     fn make_proxy(&self, a: &Arc<Asset>, j: &Job) -> Result<()> {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (a, j);
+            bail!("Pembuat proxy AVFoundation akan diaktifkan di Tahap 1B");
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
         let reel = a.proxy.clone().unwrap();
         let (w, h) = proxy_size(a.media.width, a.media.height);
         let total = (secs(a.media.duration) * reel.fps).max(1.0);
@@ -772,6 +802,7 @@ impl Library {
         let e = err.unwrap();
         *a.error.lock().unwrap() = Some(format!("{e:#}"));
         Err(e)
+        }
     }
 
     // ---------- Cache frame ----------

@@ -92,10 +92,10 @@ impl Default for Settings {
             snap: true,
             pack: crate::sistem::PONSEL,
             update_url: String::new(),
-            auto_update: true,
+            auto_update: !cfg!(target_os = "ios"),
             auto_cloud: false,
             list_view: false,
-            moving_cards: true,
+            moving_cards: !cfg!(target_os = "ios"),
             proxy: true,
         }
     }

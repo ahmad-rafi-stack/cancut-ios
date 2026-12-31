@@ -1,11 +1,15 @@
 //! Pembaruan otomatis. Daftar versi (`pembaruan.json`) ditandatangani kunci rilis, jadi tempat
 //! penyimpanannya tidak perlu dipercaya: file yang diubah orang lain selalu ditolak.
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(not(target_os = "ios"))]
 use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "ios"))]
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "ios"))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -75,12 +79,14 @@ pub fn newer(a: &str, than: &str) -> Result<bool> {
 }
 
 /// Tandatangani satu rilis dengan kunci rahasia (PKCS#8). Dipakai saat membuat installer.
+#[cfg(not(target_os = "ios"))]
 pub fn sign(secret: &[u8], r: &Release) -> Result<String> {
     let k = Ed25519KeyPair::from_pkcs8_maybe_unchecked(secret).map_err(|e| anyhow::anyhow!("Kunci rahasia tidak valid: {e}"))?;
     let release = serde_json::to_string(r)?;
     let signature = hex(k.sign(release.as_bytes()).as_ref());
     Ok(serde_json::to_string_pretty(&Signed { release, signature })?)
 }
+#[cfg(not(target_os = "ios"))]
 fn verify(text: &[u8], key: &[u8], d: Device) -> Result<Release> {
     let s: Signed = serde_json::from_slice(text).map_err(|_| anyhow::anyhow!("Isi daftar pembaruan tidak bisa dibaca. Periksa alamatnya."))?;
     UnparsedPublicKey::new(&ED25519, key).verify(s.release.as_bytes(), &unhex(&s.signature)?).map_err(|_| anyhow::anyhow!("Tanda tangan pembaruan tidak cocok, jadi ditolak"))?;
@@ -92,11 +98,13 @@ fn verify(text: &[u8], key: &[u8], d: Device) -> Result<Release> {
 }
 
 /// Tempat daftar versi dan installernya.
+#[cfg(not(target_os = "ios"))]
 #[derive(Clone, Debug, PartialEq)]
 enum Place {
     Web(String),
     Folder(PathBuf),
 }
+#[cfg(not(target_os = "ios"))]
 fn place(address: &str) -> Result<Place> {
     let a = address.trim().trim_end_matches(['/', '\\']);
     ensure!(!a.is_empty(), "Alamat pembaruan belum diisi");
@@ -115,6 +123,7 @@ fn place(address: &str) -> Result<Place> {
     }
     Ok(Place::Web(if low.ends_with(".json") { a[..a.rfind('/').unwrap()].into() } else { a.into() }))
 }
+#[cfg(not(target_os = "ios"))]
 impl Place {
     fn open(&self, file: &str, limit: Duration) -> Result<Box<dyn Read>> {
         match self {
@@ -148,47 +157,60 @@ pub struct Updater {
 impl Updater {
     /// Versi yang lebih baru dari yang berjalan, bila ada.
     pub fn check(&self) -> Result<Option<Release>> {
-        let mut b = vec![];
-        place(&self.address)?.open(self.device.list(), Duration::from_secs(30))?.take(256 << 10).read_to_end(&mut b).context("Daftar pembaruan tidak terbaca")?;
-        let r = verify(&b, &self.key, self.device)?;
-        Ok(newer(&r.version, &self.current)?.then_some(r))
+        #[cfg(target_os = "ios")]
+        return Ok(None);
+        #[cfg(not(target_os = "ios"))]
+        {
+            let mut b = vec![];
+            place(&self.address)?.open(self.device.list(), Duration::from_secs(30))?.take(256 << 10).read_to_end(&mut b).context("Daftar pembaruan tidak terbaca")?;
+            let r = verify(&b, &self.key, self.device)?;
+            Ok(newer(&r.version, &self.current)?.then_some(r))
+        }
     }
     /// Unduh installer, atau pakai yang sudah diunduh bila masih utuh.
     pub fn fetch(&self, r: &Release, stop: &dyn Fn() -> bool, progress: &dyn Fn(f32)) -> Result<PathBuf> {
-        let out = self.dir.join(&r.file);
-        if intact(&out, r) {
-            return Ok(out);
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (r, stop, progress);
+            bail!("Pembaruan otomatis dinonaktifkan di iOS");
         }
-        // Sisa unduhan lama tidak dibutuhkan lagi.
-        self.clear();
-        std::fs::create_dir_all(&self.dir)?;
-        let tmp = self.dir.join(format!("{}.part", r.file));
-        let run = || -> Result<()> {
-            let mut body = place(&self.address)?.open(&r.file, Duration::from_secs(3600))?.take(r.size + 1);
-            let mut f = std::fs::File::create(&tmp)?;
-            let (mut buf, mut n) = (vec![0u8; 1 << 18], 0u64);
-            loop {
-                if stop() {
-                    bail!("Dibatalkan");
-                }
-                let k = body.read(&mut buf).context("Unduhan pembaruan terputus")?;
-                if k == 0 {
-                    break;
-                }
-                f.write_all(&buf[..k])?;
-                n += k as u64;
-                progress(n as f32 / r.size as f32);
+        #[cfg(not(target_os = "ios"))]
+        {
+            let out = self.dir.join(&r.file);
+            if intact(&out, r) {
+                return Ok(out);
             }
-            f.sync_all()?;
-            drop(f);
-            ensure!(intact(&tmp, r), "File pembaruan rusak atau tidak cocok, jadi ditolak");
-            std::fs::rename(&tmp, &out)?;
-            Ok(())
-        };
-        run().inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })?;
-        Ok(out)
+            // Sisa unduhan lama tidak dibutuhkan lagi.
+            self.clear();
+            std::fs::create_dir_all(&self.dir)?;
+            let tmp = self.dir.join(format!("{}.part", r.file));
+            let run = || -> Result<()> {
+                let mut body = place(&self.address)?.open(&r.file, Duration::from_secs(3600))?.take(r.size + 1);
+                let mut f = std::fs::File::create(&tmp)?;
+                let (mut buf, mut n) = (vec![0u8; 1 << 18], 0u64);
+                loop {
+                    if stop() {
+                        bail!("Dibatalkan");
+                    }
+                    let k = body.read(&mut buf).context("Unduhan pembaruan terputus")?;
+                    if k == 0 {
+                        break;
+                    }
+                    f.write_all(&buf[..k])?;
+                    n += k as u64;
+                    progress(n as f32 / r.size as f32);
+                }
+                f.sync_all()?;
+                drop(f);
+                ensure!(intact(&tmp, r), "File pembaruan rusak atau tidak cocok, jadi ditolak");
+                std::fs::rename(&tmp, &out)?;
+                Ok(())
+            };
+            run().inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
+            Ok(out)
+        }
     }
     /// Hapus installer yang pernah diunduh.
     pub fn clear(&self) {
@@ -197,6 +219,7 @@ impl Updater {
         }
     }
 }
+#[cfg(not(target_os = "ios"))]
 fn intact(p: &Path, r: &Release) -> bool {
     let Ok(mut f) = std::fs::File::open(p) else { return false };
     if f.metadata().map_or(0, |m| m.len()) != r.size {
@@ -208,12 +231,28 @@ fn intact(p: &Path, r: &Release) -> bool {
 
 /// Jalankan installer. Hasil `true` berarti CanCut harus menutup diri supaya filenya bisa diganti.
 pub fn install(p: &Path, r: &Release) -> Result<bool> {
-    ensure!(intact(p, r), "File pembaruan berubah sejak diunduh. Cek pembaruan lagi.");
-    crate::sistem::install(p)
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (p, r);
+        bail!("Pembaruan otomatis dinonaktifkan di iOS. Pasang versi baru lewat TrollStore.");
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        ensure!(intact(p, r), "File pembaruan berubah sejak diunduh. Cek pembaruan lagi.");
+        crate::sistem::install(p)
+    }
 }
 pub fn install_on_exit(p: &Path, r: &Release) -> Result<()> {
-    ensure!(intact(p, r), "File pembaruan berubah sejak diunduh");
-    crate::sistem::install_on_exit(p)
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (p, r);
+        Ok(())
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        ensure!(intact(p, r), "File pembaruan berubah sejak diunduh");
+        crate::sistem::install_on_exit(p)
+    }
 }
 
 #[cfg(test)]

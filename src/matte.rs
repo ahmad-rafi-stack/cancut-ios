@@ -1,24 +1,52 @@
 //! Hapus latar belakang secara lokal dengan MODNet (Apache-2.0).
 //! Hasilnya berupa deretan gambar alfa di cache; file asli tidak berubah.
+#[cfg(not(target_os = "ios"))]
 use crate::media::{Asset, Frame, Library, ReelWriter};
+#[cfg(target_os = "ios")]
+use crate::media::{Asset, Library};
+#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "ios")]
+use anyhow::{Result, bail};
+#[cfg(not(target_os = "ios"))]
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(not(target_os = "ios"))]
 use tract_onnx::prelude::*;
 
+#[cfg(target_os = "ios")]
+pub fn model_path() -> Option<PathBuf> {
+    None
+}
+#[cfg(target_os = "ios")]
+pub fn start(lib: &Arc<Library>, a: &Arc<Asset>) {
+    if a.matte.read().unwrap().is_some() || a.media.kind == crate::model::MediaKind::Audio {
+        return;
+    }
+    lib.job(a, "matte", format!("Hapus latar {}", a.media.name), |_, _, _| bail!("Hapus latar lokal (ONNX) belum tersedia di iOS Tahap 1"));
+}
+#[cfg(target_os = "ios")]
+pub fn subject(_: &Arc<Library>, _: &Arc<Asset>, _: (crate::model::Ticks, crate::model::Ticks), _: &std::sync::atomic::AtomicBool, _: &(dyn Fn(f32) + Sync)) -> Result<Vec<(crate::model::Ticks, f32, f32)>> {
+    bail!("Bingkai otomatis (ONNX) belum tersedia di iOS Tahap 1")
+}
+
+#[cfg(not(target_os = "ios"))]
 pub fn model_path() -> Option<PathBuf> {
     crate::tools::find("models", "modnet.onnx")
 }
 
+#[cfg(not(target_os = "ios"))]
 type Plan = Arc<TypedRunnableModel>;
 
 /// Ukuran masukan: sisi panjang 512, kelipatan 32.
+#[cfg(not(target_os = "ios"))]
 fn input_size(w: u32, h: u32) -> (usize, usize) {
     let k = 512.0 / w.max(h) as f32;
     let e = |v: u32| (((v as f32 * k / 32.0).round() as usize) * 32).max(64);
     (e(w), e(h))
 }
+#[cfg(not(target_os = "ios"))]
 fn load(w: usize, h: usize) -> Result<Plan> {
     let p = model_path().ok_or_else(|| anyhow!("Model hapus latar tidak ditemukan. Pasang ulang CanCut."))?;
     tract_onnx::onnx()
@@ -29,6 +57,7 @@ fn load(w: usize, h: usize) -> Result<Plan> {
         .into_runnable()
 }
 
+#[cfg(not(target_os = "ios"))]
 fn infer(plan: &Plan, f: &Frame, w: usize, h: usize) -> Result<Vec<u8>> {
     let (fw, fh) = (f.w as usize, f.h as usize);
     let mut t = Tensor::zero::<f32>(&[1, 3, h, w])?;
@@ -53,6 +82,7 @@ fn infer(plan: &Plan, f: &Frame, w: usize, h: usize) -> Result<Vec<u8>> {
     Ok(a.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect())
 }
 
+#[cfg(not(target_os = "ios"))]
 pub fn start(lib: &Arc<Library>, a: &Arc<Asset>) {
     if a.matte.read().unwrap().is_some() {
         return;
@@ -118,6 +148,7 @@ pub fn start(lib: &Arc<Library>, a: &Arc<Asset>) {
 
 /// Jalur subjek untuk bingkai otomatis: (waktu sumber, x, y) 0..1 di gambar sumber.
 /// Orang dicari dengan model yang sama; tanpa orang, dipakai bagian yang bergerak.
+#[cfg(not(target_os = "ios"))]
 pub fn subject(lib: &Arc<Library>, a: &Arc<Asset>, range: (crate::model::Ticks, crate::model::Ticks), cancel: &std::sync::atomic::AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Result<Vec<(crate::model::Ticks, f32, f32)>> {
     let r = lib.wait_proxy(a, cancel)?;
     let (from, to) = (r.index(range.0).min(r.len() - 1), r.index(range.1).min(r.len()).max(1));

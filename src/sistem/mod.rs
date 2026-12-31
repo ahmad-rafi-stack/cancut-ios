@@ -1,4 +1,4 @@
-//! Semua yang berbeda antara Windows dan Android berada di folder ini.
+//! Semua yang berbeda antara Windows, Android, dan iOS berada di folder ini.
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -7,9 +7,13 @@ pub use self::windows::*;
 mod android;
 #[cfg(target_os = "android")]
 pub use self::android::*;
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(target_os = "ios")]
+pub use self::ios::*;
 
 /// Benar di HP: file dipilih dan disimpan lewat aplikasi, bukan lewat jendela folder.
-pub const PONSEL: bool = cfg!(target_os = "android");
+pub const PONSEL: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoiceInfo {

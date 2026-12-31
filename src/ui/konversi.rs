@@ -93,7 +93,7 @@ impl App {
                             if ui.add(egui::Button::new(bold(if crate::sistem::PONSEL { "Buka" } else { "Buka folder" }).color(c.on_accent)).fill(c.accent)).clicked() {
                                 crate::sistem::reveal(&f.to_string_lossy());
                             }
-                            #[cfg(target_os = "android")]
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
                             if ui.button("Bagikan").clicked() {
                                 crate::sistem::share(&f.to_string_lossy(), "");
                             }

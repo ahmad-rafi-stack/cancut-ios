@@ -2,19 +2,32 @@
 //! Windows menerima jawabannya di 127.0.0.1 (PKCE); HP memakai kode di google.com/device, karena
 //! Google tidak lagi menerima cara 127.0.0.1 dari aplikasi Android.
 use crate::sistem::{self, PONSEL};
-use crate::{secrets, update::VERSION};
+#[cfg(not(target_os = "ios"))]
+use crate::update::VERSION;
+use crate::secrets;
+#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(target_os = "ios")]
+use anyhow::{Context, Result, bail, ensure};
+#[cfg(not(target_os = "ios"))]
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(target_os = "ios"))]
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "ios"))]
 use std::io::{Read, Write};
+#[cfg(not(target_os = "ios"))]
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
+#[cfg(not(target_os = "ios"))]
 use std::time::{Duration, Instant};
+#[cfg(target_os = "ios")]
+use std::time::Instant;
 
 /// Folder tersembunyi milik CanCut di Drive pengguna. File Drive lainnya tidak bisa dibaca dengan izin ini.
 pub const DRIVE: &str = "https://www.googleapis.com/auth/drive.appdata";
+#[cfg(not(target_os = "ios"))]
 const BROWSER_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug)]
@@ -114,6 +127,7 @@ pub struct Account {
     state: Mutex<State>,
 }
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn http(url: &str, limit: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(format!("CanCut/{VERSION}"))
@@ -129,13 +143,16 @@ pub(crate) fn http(url: &str, limit: Duration) -> ureq::Agent {
         .build()
         .into()
 }
+#[cfg(not(target_os = "ios"))]
 pub(crate) const OFFLINE: &str = "Google tidak terjangkau. Periksa sambungan internet";
 
+#[cfg(not(target_os = "ios"))]
 fn random() -> Result<String> {
     let mut b = [0u8; 32];
     SystemRandom::new().fill(&mut b).map_err(|_| anyhow!("Angka acak tidak tersedia"))?;
     Ok(base64url(&b))
 }
+#[cfg(not(target_os = "ios"))]
 fn base64url(b: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut s = String::new();
@@ -145,9 +162,11 @@ fn base64url(b: &[u8]) -> String {
     }
     s
 }
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
+#[cfg(not(target_os = "ios"))]
 fn unescape(s: &str) -> String {
     let (b, mut out, mut i) = (s.as_bytes(), vec![], 0);
     while i < b.len() {
@@ -157,6 +176,7 @@ fn unescape(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+#[cfg(not(target_os = "ios"))]
 fn query(target: &str, key: &str) -> Option<String> {
     target.split_once('?')?.1.split('&').filter_map(|p| p.split_once('=')).find(|p| p.0 == key).map(|p| unescape(p.1))
 }
@@ -224,17 +244,20 @@ impl Account {
         s.access = None;
         self.keep(&self.vault, None)
     }
+    #[cfg(not(target_os = "ios"))]
     fn client(&self) -> Result<Client> {
         self.state.lock().unwrap().client.clone().context("Login Google belum disiapkan")
     }
 
     /// Kirim formulir ke Google. Hasilnya status dan isi JSON.
+    #[cfg(not(target_os = "ios"))]
     fn form(&self, url: &str, fields: &[(&str, &str)]) -> Result<(u16, Value)> {
         let mut r = http(url, Duration::from_secs(30)).post(url).send_form(fields.iter().copied()).map_err(|e| anyhow!("{OFFLINE} ({e})"))?;
         let st = r.status().as_u16();
         let t = r.body_mut().with_config().limit(1 << 20).read_to_string().map_err(|_| anyhow!(OFFLINE))?;
         Ok((st, serde_json::from_str(&t).unwrap_or(Value::Null)))
     }
+    #[cfg(not(target_os = "ios"))]
     fn refusal(st: u16, v: &Value) -> anyhow::Error {
         let e = v["error"].as_str().or(v["error_code"].as_str()).unwrap_or("");
         anyhow!(match e {
@@ -249,6 +272,21 @@ impl Account {
     }
 
     /// Login lewat browser komputer. Menunggu sampai selesai, dibatalkan, atau 10 menit.
+    #[cfg(target_os = "ios")]
+    pub fn login_browser(&self, _: &dyn Fn() -> bool) -> Result<Profile> {
+        bail!("Sinkronisasi Google Drive belum tersedia di iOS Tahap 1")
+    }
+    #[cfg(target_os = "ios")]
+    pub fn login_code(&self, _: &dyn Fn(Code), _: &dyn Fn() -> bool) -> Result<Profile> {
+        bail!("Sinkronisasi Google Drive belum tersedia di iOS Tahap 1")
+    }
+    #[cfg(target_os = "ios")]
+    pub fn token(&self) -> Result<String> {
+        bail!("Sinkronisasi Google Drive belum tersedia di iOS Tahap 1")
+    }
+
+    /// Login lewat browser komputer. Menunggu sampai selesai, dibatalkan, atau 10 menit.
+    #[cfg(not(target_os = "ios"))]
     pub fn login_browser(&self, stop: &dyn Fn() -> bool) -> Result<Profile> {
         let c = self.client()?;
         let l = TcpListener::bind("127.0.0.1:0").context("Login tidak bisa menerima jawaban browser")?;
@@ -283,6 +321,7 @@ impl Account {
     }
 
     /// Login dengan kode untuk HP. `show` menerima kode yang harus diketik pengguna.
+    #[cfg(not(target_os = "ios"))]
     pub fn login_code(&self, show: &dyn Fn(Code), stop: &dyn Fn() -> bool) -> Result<Profile> {
         let c = self.client()?;
         let (st, v) = self.form(&self.server.device, &[("client_id", &c.id), ("scope", &format!("openid email profile {DRIVE}"))])?;
@@ -310,6 +349,7 @@ impl Account {
         }
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn accept(&self, v: &Value, stop: &dyn Fn() -> bool) -> Result<Profile> {
         let access = v["access_token"].as_str().context("Jawaban Google tidak lengkap")?;
         let refresh = v["refresh_token"].as_str().context("Google tidak memberi izin masuk yang bertahan. Coba login lagi.")?;
@@ -330,6 +370,7 @@ impl Account {
     }
 
     /// Izin sementara untuk memanggil Drive, diperbarui sendiri bila habis.
+    #[cfg(not(target_os = "ios"))]
     pub fn token(&self) -> Result<String> {
         let (saved, client) = {
             let s = self.state.lock().unwrap();
@@ -375,11 +416,13 @@ impl Default for Account {
 }
 
 /// Dianggap habis semenit lebih awal supaya tidak kedaluwarsa di tengah jalan.
+#[cfg(not(target_os = "ios"))]
 fn until(v: &Value) -> Instant {
     Instant::now() + Duration::from_secs(v["expires_in"].as_u64().unwrap_or(3600).min(86_400).saturating_sub(60))
 }
 
 /// Layani satu kunjungan browser. `None` berarti bukan jawaban login ini.
+#[cfg(not(target_os = "ios"))]
 fn answer(mut s: TcpStream, state: &str) -> Option<Result<String, String>> {
     s.set_nonblocking(false).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;

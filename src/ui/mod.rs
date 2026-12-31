@@ -236,9 +236,9 @@ pub struct App {
     covers: home::Covers,
     prompt: Option<home::Prompt>,
     trash: Vec<Entry>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     keyboard: sistem::Keyboard,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     light_icons: Option<bool>,
     logo: egui::TextureHandle,
     sound: bool,
@@ -321,9 +321,9 @@ impl App {
             covers: Default::default(),
             prompt: None,
             trash: vec![],
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             keyboard: Default::default(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             light_icons: None,
             updates: updates::Updates::new(o.update_key),
             sound: o.sound,
@@ -338,11 +338,20 @@ impl App {
                 cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba), egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)))
             },
         };
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             sistem::attach(&cc.egui_ctx);
-            // Android menutup aplikasi tanpa pamit, jadi itu bukan tanda ada yang rusak.
+            // Sistem HP menutup aplikasi tanpa pamit, jadi itu bukan tanda ada yang rusak.
             app.crashed.clear();
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let lib_weak = Arc::downgrade(&app.lib);
+            sistem::on_memory_warning(move || {
+                if let Some(l) = lib_weak.upgrade() {
+                    l.clear_frame_cache();
+                }
+            });
         }
         if !o.open.is_empty() {
             app.new_project();
@@ -572,7 +581,7 @@ impl App {
     }
     pub(crate) fn set_full(&mut self, ctx: &egui::Context, on: bool) {
         self.full = on;
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         sistem::fullscreen(on, self.p.ratio.aspect() > 1.0);
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
@@ -1192,7 +1201,7 @@ impl eframe::App for App {
             self.overlays(&ctx);
             return;
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         self.bars(self.settings.theme != "light");
         self.keys(&ctx);
         if self.full {
@@ -1217,11 +1226,11 @@ impl eframe::App for App {
         // Terlihat di balik bilah status HP.
         v.extreme_bg_color.to_normalized_gamma_f32()
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.keyboard.feed(ctx, raw);
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.keyboard.follow(ctx);
     }

@@ -26,6 +26,8 @@ pub fn fit_window(o: &mut eframe::NativeOptions) {
             let i = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: vulkan, ..wgpu::InstanceDescriptor::new_without_display_handle() });
             let none = pollster::block_on(i.enumerate_adapters(vulkan)).is_empty();
             s.instance_descriptor.backends = if none { wgpu::Backends::GL } else { vulkan };
+        } else if cfg!(target_os = "ios") {
+            s.instance_descriptor.backends = wgpu::Backends::METAL;
         }
         s.device_descriptor = Arc::new(|a| wgpu::DeviceDescriptor { label: Some("cancut"), required_limits: limits(a.get_info().backend, &a.limits()), ..Default::default() });
     }
@@ -300,6 +302,10 @@ impl Compositor {
     }
     /// Siapkan pustaka efek lebih awal bila bisa dikerjakan di belakang layar.
     pub fn preload(&mut self) {
+        // Di iOS (A10, RAM 3 GB), tunda kompilasi uber-shader efek.wgsl agar startup instan & hemat RAM.
+        if cfg!(target_os = "ios") {
+            return;
+        }
         if !self.single() {
             self.warm();
         }

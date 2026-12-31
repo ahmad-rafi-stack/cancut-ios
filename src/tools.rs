@@ -1,9 +1,16 @@
 //! Mencari berkas pendamping (model, whisper) dan mengunduh model suara atas izin pengguna.
+#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "ios")]
+use anyhow::{Result, bail};
+#[cfg(not(target_os = "ios"))]
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "ios"))]
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_os = "ios"))]
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Folder vendor saat program dijalankan dari hasil `cargo build`.
 pub fn dev_vendor() -> Option<PathBuf> {
@@ -34,6 +41,7 @@ pub const SPEECH_MODELS: [SpeechModel; 4] = [
     SpeechModel { id: "small", label: "Bagus (488 MB, disarankan untuk Bahasa Indonesia)", bytes: 487_601_967, sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b" },
     SpeechModel { id: "large-v3-turbo-q5_0", label: "Terbaik (574 MB, lebih lambat)", bytes: 574_041_195, sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2" },
 ];
+#[cfg(not(target_os = "ios"))]
 const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1";
 
 pub fn speech_model(id: &str) -> Option<&'static SpeechModel> {
@@ -44,6 +52,13 @@ pub fn speech_model_path(id: &str) -> Option<PathBuf> {
 }
 
 /// Unduh model dan cek sidik SHA-256 sebelum dipakai.
+#[cfg(target_os = "ios")]
+pub fn download_model(_: &str, _: &AtomicBool, _: &dyn Fn(f32)) -> Result<PathBuf> {
+    bail!("Unduh model suara dinonaktifkan di iOS Tahap 1")
+}
+
+/// Unduh model dan cek sidik SHA-256 sebelum dipakai.
+#[cfg(not(target_os = "ios"))]
 pub fn download_model(id: &str, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<PathBuf> {
     let Some(m) = speech_model(id) else { bail!("Model tidak dikenal") };
     let dir = crate::store::data_dir().join("models");

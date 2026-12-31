@@ -1,14 +1,27 @@
 //! Penyedia AI: Anthropic, OpenAI, Gemini, OpenRouter, server lokal, dan CLI resmi berlangganan.
+#[cfg(not(target_os = "ios"))]
 use crate::media::{spawn, tail};
+#[cfg(not(target_os = "ios"))]
 use crate::secrets;
+#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "ios")]
+use anyhow::{Result, bail};
+#[cfg(not(target_os = "ios"))]
 use serde_json::{Value, json};
+#[cfg(target_os = "ios")]
+use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(not(target_os = "ios"))]
 use std::io::{Read, Write};
 use std::path::PathBuf;
+#[cfg(not(target_os = "ios"))]
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_os = "ios"))]
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
+#[cfg(not(target_os = "ios"))]
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,6 +86,7 @@ impl Provider {
             OpenRouter => "anthropic/claude-sonnet-5.6",
         }
     }
+    #[cfg(not(target_os = "ios"))]
     fn base(self, local: &str) -> String {
         // Hanya di versi uji: di versi rilis, kunci tidak boleh bisa dibelokkan ke alamat lain.
         if cfg!(debug_assertions)
@@ -122,9 +136,11 @@ pub fn base64(b: &[u8]) -> String {
 }
 
 /// Pengalihan tidak diikuti, supaya kunci dan isi percakapan tidak pindah ke alamat lain.
+#[cfg(not(target_os = "ios"))]
 fn http(url: &str) -> ureq::Agent {
     ureq::Agent::config_builder().https_only(url.starts_with("https://")).max_redirects(0).http_status_as_error(false).timeout_connect(Some(Duration::from_secs(15))).timeout_global(Some(Duration::from_secs(600))).build().into()
 }
+#[cfg(not(target_os = "ios"))]
 fn send(url: &str, headers: &[(&str, String)], body: Option<&Value>) -> Result<Value> {
     let a = http(url);
     let r = match body {
@@ -170,6 +186,7 @@ fn send(url: &str, headers: &[(&str, String)], body: Option<&Value>) -> Result<V
 }
 
 /// Server dari sebuah alamat (skema, host, port), dan apakah server itu ada di perangkat ini sendiri.
+#[cfg(not(target_os = "ios"))]
 fn origin(url: &str) -> Option<(String, bool)> {
     let u: ureq::http::Uri = url.trim().parse().ok()?;
     let host = u.host()?;
@@ -178,11 +195,32 @@ fn origin(url: &str) -> Option<(String, bool)> {
     Some((format!("{}://{at}", u.scheme_str()?), here))
 }
 /// Kunci server lokal disimpan bersama alamatnya ("<server> <kunci>") dan hanya berlaku untuk server itu.
+#[cfg(not(target_os = "ios"))]
 fn bound(saved: &str, url: &str) -> Option<String> {
     let (at, key) = saved.split_once(' ')?;
     (origin(url)?.0 == at).then(|| key.to_string())
 }
 
+#[cfg(target_os = "ios")]
+impl Client {
+    pub fn key(&self) -> Option<String> {
+        None
+    }
+    pub fn save_key(&self, _: &str) -> Result<()> {
+        bail!("Asisten AI belum tersedia di iOS Tahap 1")
+    }
+    pub fn receiver(&self) -> String {
+        self.provider.receiver().into()
+    }
+    pub fn models(&self) -> Result<Vec<String>> {
+        bail!("Asisten AI belum tersedia di iOS Tahap 1")
+    }
+    pub fn chat(&self, _: &str, _: &[Message], _: &AtomicBool) -> Result<(String, Usage)> {
+        bail!("Asisten AI belum tersedia di iOS Tahap 1")
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 impl Client {
     /// Kunci tersimpan untuk penyedia ini; untuk server lokal, hanya bila alamatnya masih sama.
     pub fn key(&self) -> Option<String> {
@@ -334,6 +372,7 @@ impl Client {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn cli_command(exe: &PathBuf) -> Command {
     let mut c = Command::new(exe);
     crate::media::background(&mut c);
@@ -344,25 +383,41 @@ fn cli_command(exe: &PathBuf) -> Command {
     c
 }
 pub fn cli_path(p: Provider) -> Option<PathBuf> {
-    let name = if p == ClaudeCli { "claude" } else { "codex" };
-    if cfg!(debug_assertions)
-        && let Ok(x) = std::env::var(format!("CANCUT_{}_EXE", name.to_uppercase()))
+    #[cfg(target_os = "ios")]
     {
-        return Some(x.into());
+        let _ = p;
+        return None;
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).flat_map(|d| ["exe", "cmd"].map(|e| d.join(format!("{name}.{e}")))).find(|f| cfg!(windows) && f.is_file())
+    #[cfg(not(target_os = "ios"))]
+    {
+        let name = if p == ClaudeCli { "claude" } else { "codex" };
+        if cfg!(debug_assertions)
+            && let Ok(x) = std::env::var(format!("CANCUT_{}_EXE", name.to_uppercase()))
+        {
+            return Some(x.into());
+        }
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).flat_map(|d| ["exe", "cmd"].map(|e| d.join(format!("{name}.{e}")))).find(|f| cfg!(windows) && f.is_file())
+    }
 }
 /// Tanya CLI-nya sendiri apakah sudah login. Hanya jawaban ya/tidak yang dipakai.
 pub fn cli_logged_in(p: Provider) -> Result<bool> {
-    let exe = cli_path(p).context("Belum terpasang")?;
-    let mut c = cli_command(&exe);
-    c.args(if p == ClaudeCli { ["auth", "status"] } else { ["login", "status"] });
-    let mut r = spawn(c, false, true)?;
-    let mut s = String::new();
-    let _ = r.output.take().unwrap().read_to_string(&mut s);
-    let ok = r.wait()?.0;
-    Ok(ok && !s.replace(' ', "").contains("\"loggedIn\":false"))
+    #[cfg(target_os = "ios")]
+    {
+        let _ = p;
+        return Ok(false);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let exe = cli_path(p).context("Belum terpasang")?;
+        let mut c = cli_command(&exe);
+        c.args(if p == ClaudeCli { ["auth", "status"] } else { ["login", "status"] });
+        let mut r = spawn(c, false, true)?;
+        let mut s = String::new();
+        let _ = r.output.take().unwrap().read_to_string(&mut s);
+        let ok = r.wait()?.0;
+        Ok(ok && !s.replace(' ', "").contains("\"loggedIn\":false"))
+    }
 }
 
 // ---------- Harga ----------
@@ -387,12 +442,17 @@ pub fn parse_prices(v: &Value) -> HashMap<String, (f64, f64)> {
         .collect()
 }
 pub fn load_prices() -> Result<()> {
-    if prices().lock().unwrap().is_some() {
-        return Ok(());
+    #[cfg(target_os = "ios")]
+    return Ok(());
+    #[cfg(not(target_os = "ios"))]
+    {
+        if prices().lock().unwrap().is_some() {
+            return Ok(());
+        }
+        let v = send(&format!("{}/models", OpenRouter.base("")), &[], None)?;
+        *prices().lock().unwrap() = Some(parse_prices(&v));
+        Ok(())
     }
-    let v = send(&format!("{}/models", OpenRouter.base("")), &[], None)?;
-    *prices().lock().unwrap() = Some(parse_prices(&v));
-    Ok(())
 }
 impl Client {
     /// Harga per token bila diketahui. Tidak pernah ditebak.

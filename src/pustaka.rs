@@ -1,14 +1,24 @@
 //! Mencari musik dan efek suara berlisensi bebas di Openverse (Jamendo, Freesound, Wikimedia).
 //! Yang dikirim hanya kata yang dicari. Tidak perlu akun.
+#[cfg(not(target_os = "ios"))]
 use crate::media::probe;
 use crate::model::*;
+#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "ios")]
+use anyhow::{Result, bail};
+#[cfg(not(target_os = "ios"))]
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "ios"))]
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_os = "ios"))]
+use std::sync::atomic::Ordering::Relaxed;
+#[cfg(not(target_os = "ios"))]
 use std::time::Duration;
 
+#[cfg(not(target_os = "ios"))]
 const API: &str = "https://api.openverse.org/v1/audio/";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,11 +33,19 @@ pub struct Hit {
     pub credit: String,
 }
 
+#[cfg(not(target_os = "ios"))]
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(12))).timeout_recv_response(Some(Duration::from_secs(25))).user_agent("Mozilla/5.0 (video-editor)").build().into()
 }
 
 /// Cari lagu (`music`) atau efek suara. Hanya lisensi yang boleh dipakai untuk usaha dan boleh diubah.
+#[cfg(target_os = "ios")]
+pub fn search(_: &str, _: bool, _: u32) -> Result<(Vec<Hit>, u64)> {
+    bail!("Pustaka suara daring belum tersedia di iOS Tahap 1")
+}
+
+/// Cari lagu (`music`) atau efek suara. Hanya lisensi yang boleh dipakai untuk usaha dan boleh diubah.
+#[cfg(not(target_os = "ios"))]
 pub fn search(words: &str, music: bool, page: u32) -> Result<(Vec<Hit>, u64)> {
     let words = words.trim();
     if words.is_empty() {
@@ -77,6 +95,13 @@ pub fn parse(j: &serde_json::Value) -> (Vec<Hit>, u64) {
 }
 
 /// Unduh satu suara ke `dir` dan kenali isinya.
+#[cfg(target_os = "ios")]
+pub fn fetch(_: &Hit, _: &Path, _: &AtomicBool, _: &dyn Fn(f32)) -> Result<Media> {
+    bail!("Pustaka suara daring belum tersedia di iOS Tahap 1")
+}
+
+/// Unduh satu suara ke `dir` dan kenali isinya.
+#[cfg(not(target_os = "ios"))]
 pub fn fetch(h: &Hit, dir: &Path, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<Media> {
     const MOST: u64 = 120_000_000;
     std::fs::create_dir_all(dir)?;
@@ -149,12 +174,20 @@ pub fn rights(m: &Media, own: &[&Path]) -> (Rights, String) {
 }
 /// Keterangan di dalam file (judul, artis, hak cipta).
 fn tags(p: &Path) -> Vec<(String, String)> {
-    let Ok(mut c) = crate::media::tool("ffprobe") else { return vec![] };
-    let Ok(o) = c.args(["-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json"]).arg(p).output() else { return vec![] };
-    let Ok(j) = serde_json::from_slice::<serde_json::Value>(&o.stdout) else { return vec![] };
-    let mut v = vec![];
-    for t in std::iter::once(&j["format"]["tags"]).chain(j["streams"].as_array().into_iter().flatten().map(|s| &s["tags"])) {
-        v.extend(t.as_object().into_iter().flatten().filter_map(|(k, x)| Some((k.clone(), x.as_str()?.to_string()))));
+    #[cfg(target_os = "ios")]
+    {
+        let _ = p;
+        return vec![];
     }
-    v
+    #[cfg(not(target_os = "ios"))]
+    {
+        let Ok(mut c) = crate::media::tool("ffprobe") else { return vec![] };
+        let Ok(o) = c.args(["-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json"]).arg(p).output() else { return vec![] };
+        let Ok(j) = serde_json::from_slice::<serde_json::Value>(&o.stdout) else { return vec![] };
+        let mut v = vec![];
+        for t in std::iter::once(&j["format"]["tags"]).chain(j["streams"].as_array().into_iter().flatten().map(|s| &s["tags"])) {
+            v.extend(t.as_object().into_iter().flatten().filter_map(|(k, x)| Some((k.clone(), x.as_str()?.to_string()))));
+        }
+        v
+    }
 }

@@ -1,15 +1,24 @@
 //! Mencari wajah dan 478 titiknya secara lokal: YuNet (MIT) menemukan wajah,
 //! Face Landmarker dari MediaPipe (Apache-2.0) menandai mata, bibir, alis, dan garis wajah.
+#[cfg(not(target_os = "ios"))]
 use crate::media::{Asset, Frame, Job, Library};
+#[cfg(target_os = "ios")]
+use crate::media::{Asset, Library};
 use crate::model::*;
+#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "ios")]
+use anyhow::bail;
+#[cfg(not(target_os = "ios"))]
 use rayon::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(not(target_os = "ios"))]
 use tract_onnx::prelude::*;
 
 pub const POINTS: usize = 478;
 /// Wajah yang ditandai dalam satu gambar.
+#[cfg(not(target_os = "ios"))]
 const MOST: usize = 8;
 
 /// Satu wajah; titiknya 0..1 di gambar sumber.
@@ -58,6 +67,7 @@ impl Faces {
         v.sort_by_key(|x| (std::cmp::Reverse(x.1), x.0));
         v.into_iter().map(|x| x.0).collect()
     }
+    #[cfg(not(target_os = "ios"))]
     fn save(&self, p: &Path) -> Result<()> {
         let mut b = b"CCW1".to_vec();
         b.extend(self.fps.to_le_bytes());
@@ -101,9 +111,21 @@ impl Faces {
     }
 }
 
-type Plan = Arc<TypedRunnableModel>;
+#[cfg(target_os = "ios")]
+pub fn start(lib: &Arc<Library>, a: &Arc<Asset>) {
+    if a.faces.read().unwrap().is_some() || a.media.kind == MediaKind::Audio {
+        return;
+    }
+    lib.job(a, "faces", format!("Mencari wajah di {}", a.media.name), |_, _, _| bail!("Pengenal wajah lokal (ONNX) belum tersedia di iOS Tahap 1"));
+}
 
-pub struct Finder {
+#[cfg(not(target_os = "ios"))]
+mod onnx {
+    use super::*;
+
+    type Plan = Arc<TypedRunnableModel>;
+
+    pub struct Finder {
     find: Plan,
     size: (usize, usize),
     mark: Plan,
@@ -378,3 +400,6 @@ fn calm(v: Vec<Vec<Face>>) -> Vec<Vec<Face>> {
         })
         .collect()
 }
+}
+#[cfg(not(target_os = "ios"))]
+pub use self::onnx::{Finder, start};

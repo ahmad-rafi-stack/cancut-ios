@@ -61,6 +61,13 @@ fn make_cover(p: &Project, lib: &Arc<crate::media::Library>, out: &Path) -> anyh
 /// Sampul cepat untuk proyek yang belum pernah dibuka di sini: satu gambar dari video pertamanya,
 /// tanpa menyiapkan pratinjau seluruh medianya.
 fn quick_cover(p: &Project, out: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (p, out);
+        anyhow::bail!("Sampul cepat iOS akan diaktifkan di Tahap 1B");
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
     let at = (TPS / 2).min(p.duration() - 1);
     let (path, t) = crate::scene::evaluate(p, at, None)
         .into_iter()
@@ -72,6 +79,7 @@ fn quick_cover(p: &Project, out: &Path) -> anyhow::Result<()> {
     let r = if s.status.success() { std::fs::rename(&tmp, out).map_err(Into::into) } else { Err(anyhow::anyhow!("Sampul gagal dibuat")) };
     let _ = std::fs::remove_file(&tmp);
     r
+    }
 }
 
 /// Dialog kecil di beranda.
@@ -218,7 +226,7 @@ impl App {
         if small {
             ponsel::touch(ui);
             egui::Panel::bottom("beranda-menu").exact_size(60.0).show_separator_line(false).frame(egui::Frame::new().fill(c.panel)).show(ui, |ui| self.home_tabs(ui));
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             self.bars(shelf == Shelf::Here || self.settings.theme != "light");
             if shelf == Shelf::Here {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.front_phone(ui));
@@ -242,7 +250,7 @@ impl App {
         });
     }
     /// Ikon bilah status HP: terang di atas gambar malam dan tema gelap.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) fn bars(&mut self, light_icons: bool) {
         if self.light_icons != Some(light_icons) {
             self.light_icons = Some(light_icons);

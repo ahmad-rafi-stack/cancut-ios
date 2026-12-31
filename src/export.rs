@@ -27,16 +27,24 @@ pub enum Engine {
     Nvenc,
     Amf,
     MediaCodec,
+    VideoToolbox,
     Cpu,
 }
 impl Engine {
     /// Yang mungkin ada di sistem ini.
-    pub const ALL: &[Engine] = if crate::sistem::PONSEL { &[Engine::MediaCodec, Engine::Cpu] } else { &[Engine::Nvenc, Engine::Amf, Engine::Cpu] };
+    pub const ALL: &[Engine] = if cfg!(target_os = "ios") {
+        &[Engine::VideoToolbox]
+    } else if crate::sistem::PONSEL {
+        &[Engine::MediaCodec, Engine::Cpu]
+    } else {
+        &[Engine::Nvenc, Engine::Amf, Engine::Cpu]
+    };
     pub fn label(self) -> &'static str {
         match self {
             Engine::Nvenc => "NVIDIA (NVENC)",
             Engine::Amf => "AMD (AMF)",
             Engine::MediaCodec => "Chip video HP",
+            Engine::VideoToolbox => "Chip video iPhone (VideoToolbox)",
             Engine::Cpu => "Prosesor (CPU)",
         }
     }
@@ -48,6 +56,8 @@ impl Engine {
             (Engine::Amf, Codec::Hevc) => "hevc_amf",
             (Engine::MediaCodec, Codec::H264) => "h264_mediacodec",
             (Engine::MediaCodec, Codec::Hevc) => "hevc_mediacodec",
+            (Engine::VideoToolbox, Codec::H264) => "h264_videotoolbox",
+            (Engine::VideoToolbox, Codec::Hevc) => "hevc_videotoolbox",
             (Engine::Cpu, Codec::H264) => "libx264",
             (Engine::Cpu, Codec::Hevc) => "libx265",
         }
@@ -100,6 +110,12 @@ pub fn free_bytes(p: &Path) -> Option<u64> {
 
 /// Mesin yang benar-benar bisa mengodekan di komputer ini (dicoba sungguhan, sekali).
 pub fn engines(codec: Codec) -> Vec<Engine> {
+    #[cfg(target_os = "ios")]
+    {
+        return if codec == Codec::H264 { vec![Engine::VideoToolbox] } else { vec![] };
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
     static C: OnceLock<[Vec<Engine>; 2]> = OnceLock::new();
     let all = C.get_or_init(|| {
         [Codec::H264, Codec::Hevc].map(|c| {
@@ -116,6 +132,7 @@ pub fn engines(codec: Codec) -> Vec<Engine> {
         })
     });
     all[(codec == Codec::Hevc) as usize].clone()
+    }
 }
 
 /// Tunggu program selesai dengan baik; yang macet dihentikan.
@@ -185,6 +202,13 @@ static NV_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Decoder {
     fn start(m: &Media, from: Ticks, w: u32, h: u32) -> Result<Decoder> {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (m, from, w, h);
+            bail!("Dekoder video ekspor AVFoundation akan diaktifkan di Tahap 1C");
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
         let fps = m.fps.clamp(1.0, 240.0);
         let first = ((secs(from) * fps + 1e-3).floor() as usize).min(((secs(m.duration) * fps) as usize).saturating_sub(1));
         let mut c = tool("ffmpeg")?;
@@ -210,6 +234,7 @@ impl Decoder {
             }
         });
         Ok(Decoder { run, rx, back, fps, w, h, next: first, cur: None, ended: false })
+        }
     }
     fn frame(&mut self, t: Ticks, name: &str) -> Result<Arc<Nv12>> {
         let want = (secs(t.max(0)) * self.fps + 1e-3).floor() as usize;
@@ -493,6 +518,13 @@ fn mov(p: &Path) -> bool {
 
 /// Ekspor suaranya saja, tanpa gambar.
 pub fn run_audio(p: &Project, lib: &Arc<Library>, path: &Path, format: crate::ubah::Format, kbps: u32, pr: &Progress) -> Result<Report> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (p, lib, path, format, kbps, pr);
+        bail!("Ekspor suara terpisah belum tersedia di iOS Tahap 1");
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
     let started = Instant::now();
     let dur = p.duration();
     if dur == 0 {
@@ -539,6 +571,7 @@ pub fn run_audio(p: &Project, lib: &Arc<Library>, path: &Path, format: crate::ub
     crate::media::run_stream(c, &pr.cancel, |_| Ok(()))?;
     std::fs::rename(&part, path).context("Hasil ekspor tidak bisa disimpan. Mungkin file lama sedang dibuka.")?;
     Ok(Report { path: path.into(), engine: Engine::Cpu, frames: 0, size: (0, 0), bytes: path.metadata().map_or(0, |m| m.len()), seconds: started.elapsed().as_secs_f64(), notes: vec![] })
+    }
 }
 
 struct Cleanup(Vec<PathBuf>);
@@ -584,7 +617,7 @@ fn encoder_args(e: Engine, s: &Settings) -> Vec<String> {
     let extra: &[&str] = match e {
         Engine::Nvenc => &["-preset", "p4", "-rc", "vbr", "-spatial-aq", "1", "-bf", "2"],
         Engine::Amf => &["-usage", "transcoding", "-quality", "balanced", "-rc", "vbr_peak"],
-        Engine::MediaCodec => &["-bitrate_mode", "vbr"],
+        Engine::MediaCodec | Engine::VideoToolbox => &["-bitrate_mode", "vbr"],
         Engine::Cpu if s.codec == Codec::H264 => &["-preset", if s.short > 1080 { "veryfast" } else { "fast" }],
         Engine::Cpu => &["-preset", if s.short > 1080 { "ultrafast" } else { "veryfast" }, "-x265-params", "log-level=error"],
     };
@@ -599,6 +632,13 @@ fn encoder_args(e: Engine, s: &Settings) -> Vec<String> {
 }
 
 fn encode(p: &Project, lib: &Arc<Library>, s: &Settings, e: Engine, wav: &Path, part: &Path, frames: u64, pr: &Progress) -> Result<(u32, u32), Fail> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (p, lib, s, e, wav, part, frames, pr);
+        return Err(Fail::Fatal(anyhow!("Ekspor H.264 VideoToolbox akan diaktifkan di Tahap 1C")));
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
     let (w, h) = canvas(p, s.short);
     let mut c = tool("ffmpeg")?;
     c.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &format!("{w}x{h}"), "-framerate", &s.fps.to_string()]);
@@ -705,6 +745,7 @@ fn encode(p: &Project, lib: &Arc<Library>, s: &Settings, e: Engine, wav: &Path, 
         }
     }
     Ok((w, h))
+    }
 }
 
 enum Fed {

@@ -73,7 +73,7 @@ pub fn pal(ctx: &egui::Context) -> Palette {
 }
 
 pub fn apply(ctx: &egui::Context, name: &str) {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     crate::sistem::light_bars(name == "light");
     ctx.set_theme(match name {
         "light" => ThemePreference::Light,

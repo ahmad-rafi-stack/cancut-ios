@@ -202,8 +202,8 @@ pub(crate) fn trees() -> Option<&'static Trees> {
     static T: OnceLock<Trees> = OnceLock::new();
     static GO: Once = Once::new();
     GO.call_once(|| {
-        // Separuh inti saja supaya pembukaan program tidak tersendat.
-        let half = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+        // Separuh inti saja supaya pembukaan program tidak tersendat; di iOS cukup 1 thread agar hemat RAM A10.
+        let half = if cfg!(target_os = "ios") { 1 } else { std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)) };
         std::thread::spawn(move || match rayon::ThreadPoolBuilder::new().num_threads(half).build() {
             Ok(p) => T.set(p.install(make)),
             Err(_) => T.set(make()),

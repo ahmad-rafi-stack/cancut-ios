@@ -54,19 +54,27 @@ impl Recorder {
 
 /// Simpan sampel mentah sebagai WAV 48 kHz stereo.
 pub fn save(dir: &Path, samples: &[f32], rate: u32, channels: u16) -> Result<Media> {
-    if samples.len() < rate as usize / 10 * channels.max(1) as usize {
-        bail!("Rekamannya terlalu pendek");
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (dir, samples, rate, channels);
+        bail!("Rekam suara belum tersedia di iOS Tahap 1");
     }
-    std::fs::create_dir_all(dir)?;
-    let id = crate::store::new_id();
-    let raw = dir.join(format!("rekaman-{id}.raw"));
-    let out = dir.join(format!("rekaman-{id}.wav"));
-    std::fs::write(&raw, bytemuck::cast_slice::<f32, u8>(samples))?;
-    let r = tool("ffmpeg")?.args(["-v", "error", "-y", "-f", "f32le", "-ar", &rate.to_string(), "-ac", &channels.to_string(), "-i"]).arg(&raw).args(["-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"]).arg(&out).output();
-    let _ = std::fs::remove_file(&raw);
-    let r = r?;
-    if !r.status.success() {
-        bail!("Rekaman tidak bisa disimpan: {}", tail(&String::from_utf8_lossy(&r.stderr)));
+    #[cfg(not(target_os = "ios"))]
+    {
+        if samples.len() < rate as usize / 10 * channels.max(1) as usize {
+            bail!("Rekamannya terlalu pendek");
+        }
+        std::fs::create_dir_all(dir)?;
+        let id = crate::store::new_id();
+        let raw = dir.join(format!("rekaman-{id}.raw"));
+        let out = dir.join(format!("rekaman-{id}.wav"));
+        std::fs::write(&raw, bytemuck::cast_slice::<f32, u8>(samples))?;
+        let r = tool("ffmpeg")?.args(["-v", "error", "-y", "-f", "f32le", "-ar", &rate.to_string(), "-ac", &channels.to_string(), "-i"]).arg(&raw).args(["-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"]).arg(&out).output();
+        let _ = std::fs::remove_file(&raw);
+        let r = r?;
+        if !r.status.success() {
+            bail!("Rekaman tidak bisa disimpan: {}", tail(&String::from_utf8_lossy(&r.stderr)));
+        }
+        Ok(Media { name: "Rekaman suara".into(), ..probe(&out)? })
     }
-    Ok(Media { name: "Rekaman suara".into(), ..probe(&out)? })
 }

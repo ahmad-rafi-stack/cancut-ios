@@ -24,16 +24,21 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 zune-jpeg = "0.5"
 cosmic-text = "0.19"
 cpal = "0.18"
-ureq = { version = "3", features = ["json"] }
 nnnoiseless = { version = "0.5", default-features = false }
-tract-onnx = "0.23"
 memmap2 = "0.9"
 rayon = "1"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 sha2 = "0.10"
-ring = "0.17"
 rustfft = "6"
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+ureq = { version = "3", features = ["json"] }
+tract-onnx = "0.23"
+ring = "0.17"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit"] }

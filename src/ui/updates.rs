@@ -40,11 +40,18 @@ impl App {
     }
     /// Dipanggil tiap frame; bekerja hanya saat waktunya tiba dan ada tempat untuk bertanya.
     pub(crate) fn auto_update(&mut self) {
+        if cfg!(target_os = "ios") {
+            return;
+        }
         if self.settings.auto_update && Instant::now() >= self.updates.next && !self.update_address().is_empty() {
             self.check_update();
         }
     }
     pub(crate) fn check_update(&mut self) {
+        if cfg!(target_os = "ios") {
+            self.updates.stage = Stage::Failed("Pembaruan otomatis dinonaktifkan di iOS (pasang lewat TrollStore).".into());
+            return;
+        }
         self.updates.next = Instant::now() + EVERY;
         if matches!(self.updates.stage, Stage::Checking | Stage::Downloading(_) | Stage::Ready(..)) {
             return;

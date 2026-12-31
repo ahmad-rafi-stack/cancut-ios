@@ -204,7 +204,7 @@ impl App {
                         if ui.add(egui::Button::new(bold(if crate::sistem::PONSEL { "Buka" } else { "Buka folder" }).color(c.on_accent)).fill(c.accent)).clicked() {
                             crate::sistem::reveal(&f.path);
                         }
-                        #[cfg(target_os = "android")]
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
                         if ui.button("Aplikasi lain").clicked() {
                             crate::sistem::share(&f.path, "");
                         }
@@ -332,7 +332,7 @@ impl App {
                         self.settings.export_dir = x.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
                         let _ = self.store.save_settings(&self.settings);
                     }
-                    ui.add(egui::Label::new(if crate::sistem::PONSEL { "Galeri dan folder Download/CanCut".into() } else { x.path.display().to_string() }).truncate());
+                    ui.add(egui::Label::new(if cfg!(target_os = "ios") { "Apple Photos".into() } else if crate::sistem::PONSEL { "Galeri dan folder Download/CanCut".into() } else { x.path.display().to_string() }).truncate());
                 });
             });
             if !x.custom || before != (x.short, x.fps, x.codec) {
@@ -380,7 +380,7 @@ impl App {
             self.export.open = false;
         }
     }
-    /// Android: langsung ke aplikasinya. Windows: halaman unggah, dengan lokasi video siap ditempel.
+    /// Android/iOS: bagikan langsung. Windows: halaman unggah, dengan lokasi video siap ditempel.
     fn share_to(&mut self, ctx: &egui::Context, i: usize, path: &str) {
         let (name, url, app) = SHARE[i];
         #[cfg(target_os = "android")]
@@ -388,11 +388,19 @@ impl App {
             crate::sistem::share(path, app);
             return;
         }
-        let _ = app;
-        ctx.copy_text(path.into());
-        match crate::sistem::browse(url) {
-            Ok(()) => self.say(format!("{name} dibuka. Lokasi video sudah disalin.")),
-            Err(e) => self.fail(format!("{e:#}")),
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (ctx, name, url, app);
+            crate::sistem::share(path, "");
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = app;
+            ctx.copy_text(path.into());
+            match crate::sistem::browse(url) {
+                Ok(()) => self.say(format!("{name} dibuka. Lokasi video sudah disalin.")),
+                Err(e) => self.fail(format!("{e:#}")),
+            }
         }
     }
 

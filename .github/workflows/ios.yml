@@ -1,0 +1,75 @@
+# Build CanCut iOS (.ipa unsigned/ad-hoc siap pasang di TrollStore) pada runner macOS.
+# Target: iPhone 7 Plus (iOS 15.8.8, arm64 / A10, min deployment target iOS 15.0).
+name: Build iOS (TrollStore IPA)
+
+on:
+  push:
+    branches: [main, master, "ios*"]
+    paths-ignore: ["README*.md", "docs/**"]
+  workflow_dispatch:
+    inputs:
+      debug:
+        description: "Bangun profil debug (lebih cepat, biner lebih besar)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.101.0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ios:
+    name: IPA iOS (arm64, min iOS 15.0)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Siapkan Rust untuk aarch64-apple-ios
+        run: |
+          if ! rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-ios; then
+            echo "::warning::Toolchain $RUSTUP_TOOLCHAIN tidak tersedia, memakai stable."
+            rustup toolchain install stable --profile minimal --target aarch64-apple-ios
+            echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+          fi
+          rustc --version
+          cargo --version
+          xcodebuild -version
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/ios-cargo/aarch64-apple-ios
+            target/ios/fonts
+          key: ios-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ios-${{ runner.os }}-
+
+      - name: Bangun & kemas CanCut-iOS.ipa
+        env:
+          BUILD_NUM: ${{ github.run_number }}
+          IS_DEBUG: ${{ inputs.debug == true }}
+        run: |
+          ARGS=("--build" "$BUILD_NUM")
+          if [ "$IS_DEBUG" = "true" ]; then
+            ARGS+=("--debug")
+          fi
+          python3 ios/buat.py "${ARGS[@]}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CanCut-iOS-TrollStore-IPA
+          path: dist/CanCut-iOS-*.ipa
+          compression-level: 0
+          if-no-files-found: error
