@@ -643,7 +643,13 @@ impl App {
             Want::Project => ("Buka file proyek", "Proyek CanCut", &["cancut", "json"][..]),
             Want::Start(Start::Photo) => ("Pilih foto", "Foto", PHOTO),
             Want::Start(_) => ("Pilih video atau gambar", "Media", MEDIA),
-            Want::Client => ("Pilih file JSON dari Google Cloud", "File JSON", &["json"][..]),
+            Want::Client => {
+                if cfg!(target_os = "ios") {
+                    ("Pilih file .plist atau .json dari Google Cloud", "File OAuth", &["plist", "json"][..])
+                } else {
+                    ("Pilih file JSON dari Google Cloud", "File JSON", &["json"][..])
+                }
+            }
             Want::Font(_) => ("Pilih file huruf", "Huruf", &["ttf", "otf", "ttc"][..]),
             Want::Captions => ("Pilih file subtitle", "Subtitle", &["srt", "vtt", "lrc", "txt"][..]),
             Want::Convert => ("Pilih video atau suara", "Media", CONVERT),

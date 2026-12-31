@@ -69,6 +69,16 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> c_int;
+    fn cancut_ios_random_bytes(buf: *mut u8, len: usize) -> c_int;
+    fn cancut_ios_web_auth(
+        url: *const c_char,
+        scheme: *const c_char,
+        cancel_cb: Option<CancelCb>,
+        cb_ctx: *mut c_void,
+        out_callback_url: *mut *mut c_char,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
 }
 
 pub struct Response {
@@ -379,4 +389,46 @@ pub fn download_stream(
         }
     }
     run(url, headers, timeout, follow_redirects, stop, on_status, on_chunk)
+}
+
+/// Isi buffer dengan byte acak kriptografis (`SecRandomCopyBytes` bawaan iOS).
+pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
+    if unsafe { cancut_ios_random_bytes(buf.as_mut_ptr(), buf.len()) } == 0 {
+        bail!("Angka acak tidak tersedia");
+    }
+    Ok(())
+}
+
+/// Jalankan `ASWebAuthenticationSession` untuk OAuth PKCE native iOS dan kembalikan URL callback-nya.
+pub fn web_auth(url: &str, scheme: &str, stop: &dyn Fn() -> bool) -> Result<String> {
+    fn run<S: Fn() -> bool>(url: &str, scheme: &str, mut stop: S) -> Result<String> {
+        extern "C" fn on_cancel<S: Fn() -> bool>(ctx: *mut c_void) -> c_int {
+            let f = unsafe { &*(ctx as *const S) };
+            f() as c_int
+        }
+        let (cu, cs) = (cstr(url), cstr(scheme));
+        let mut out_ptr: *mut c_char = std::ptr::null_mut();
+        let mut err = [0u8; 512];
+        let ok = unsafe {
+            cancut_ios_web_auth(
+                cu.as_ptr(),
+                cs.as_ptr(),
+                Some(on_cancel::<S>),
+                (&mut stop as *mut S).cast(),
+                &mut out_ptr,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        if ok == 0 || out_ptr.is_null() {
+            if !out_ptr.is_null() {
+                unsafe { cancut_ios_net_free(out_ptr.cast()) };
+            }
+            bail!("{}", err_text(&err));
+        }
+        let cb = unsafe { CStr::from_ptr(out_ptr) }.to_string_lossy().into_owned();
+        unsafe { cancut_ios_net_free(out_ptr.cast()) };
+        Ok(cb)
+    }
+    run(url, scheme, stop)
 }

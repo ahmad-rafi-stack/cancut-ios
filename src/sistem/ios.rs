@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn cancut_ios_browse(url: *const c_char) -> c_int;
     fn cancut_ios_keyboard(show: c_int);
     fn cancut_ios_copy(text: *const c_char);
+    fn cancut_ios_paste() -> *mut c_char;
     fn cancut_ios_busy(on: c_int);
     fn cancut_ios_light_bars(light: c_int);
     fn cancut_ios_fullscreen(on: c_int, wide: c_int);
@@ -206,7 +207,7 @@ pub fn pick(_: &str, _: &str, ext: &[&str], many: bool) -> Option<Vec<PathBuf>> 
         "media"
     } else if ext.contains(&"png") {
         "foto"
-    } else if ext.contains(&"json") {
+    } else if ext.contains(&"plist") || ext.contains(&"json") {
         "json"
     } else {
         "file"
@@ -279,6 +280,16 @@ pub fn browse(url: &str) -> Result<()> {
 pub fn copy_text(text: &str) {
     let s = cstr(text);
     unsafe { cancut_ios_copy(s.as_ptr()) };
+}
+/// Ambil teks dari `UIPasteboard` untuk tombol Tempel cepat di iOS.
+pub fn paste_text() -> Option<String> {
+    let ptr = unsafe { cancut_ios_paste() };
+    if ptr.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { cancut_ios_free(ptr.cast()) };
+    (!s.is_empty()).then_some(s)
 }
 pub fn news() -> Vec<News> {
     let mut k = KABAR.lock().unwrap_or_else(|e| e.into_inner());

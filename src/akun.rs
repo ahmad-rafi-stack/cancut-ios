@@ -10,7 +10,6 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(not(target_os = "ios"))]
 use sha2::{Digest, Sha256};
 #[cfg(not(target_os = "ios"))]
 use std::io::{Read, Write};
@@ -63,7 +62,7 @@ impl Client {
     fn new(id: &str, secret: &str) -> Result<Client> {
         let (id, secret) = (id.trim(), secret.trim());
         ensure!(id.ends_with(".apps.googleusercontent.com") && id.len() < 200 && !id.contains(char::is_whitespace), "Client ID Google tidak valid");
-        ensure!(!secret.is_empty() && secret.len() < 200 && !secret.contains(char::is_whitespace), "Client secret Google tidak valid");
+        ensure!((cfg!(target_os = "ios") || !secret.is_empty()) && secret.len() < 200 && !secret.contains(char::is_whitespace), "Client secret Google tidak valid");
         Ok(Client { id: id.into(), secret: secret.into() })
     }
     /// Pengenal bawaan dari `assets/google.txt`; kosong bila pemilik CanCut belum mengisinya.
@@ -82,10 +81,41 @@ impl Client {
         let s = |k: &str| c[k].as_str().unwrap_or("");
         Client::new(s("client_id"), s("client_secret"))
     }
+    /// Baca file `.plist` (OAuth client tipe iOS), `.json`, atau Client ID langsung.
+    pub fn from_file(text: &str) -> Result<Client> {
+        let t = text.trim();
+        if cfg!(target_os = "ios") {
+            if t.ends_with(".apps.googleusercontent.com") && !t.contains(char::is_whitespace) {
+                return Client::new(t, "");
+            }
+            if let Some(id) = plist_string(t, "CLIENT_ID") {
+                return Client::new(id, "");
+            }
+        }
+        Client::from_json(t)
+    }
+    /// Buat pengenal langsung dari tempelan `Client ID` (khusus iOS public client PKCE tanpa `client_secret`).
+    #[cfg(target_os = "ios")]
+    pub fn from_id(id: &str) -> Result<Client> {
+        Client::new(id, "")
+    }
     /// Jenis client yang harus dibuat untuk perangkat ini.
     pub fn kind() -> &'static str {
-        if PONSEL { "TVs and Limited Input devices" } else { "Desktop app" }
+        if cfg!(target_os = "ios") {
+            "iOS (Bundle ID: id.cancut.app)"
+        } else if PONSEL {
+            "TVs and Limited Input devices"
+        } else {
+            "Desktop app"
+        }
     }
+}
+
+fn plist_string<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let tag = format!("<key>{key}</key>");
+    let rest = text.split_once(&tag)?.1;
+    let after = rest.split_once("<string>")?.1;
+    Some(after.split_once("</string>")?.0.trim())
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -139,13 +169,14 @@ pub(crate) fn http(url: &str, limit: Duration) -> ureq::Agent {
 }
 pub(crate) const OFFLINE: &str = "Google tidak terjangkau. Periksa sambungan internet";
 
-#[cfg(not(target_os = "ios"))]
 fn random() -> Result<String> {
     let mut b = [0u8; 32];
+    #[cfg(not(target_os = "ios"))]
     SystemRandom::new().fill(&mut b).map_err(|_| anyhow!("Angka acak tidak tersedia"))?;
+    #[cfg(target_os = "ios")]
+    crate::http_ios::random_bytes(&mut b)?;
     Ok(base64url(&b))
 }
-#[cfg(not(target_os = "ios"))]
 fn base64url(b: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut s = String::new();
@@ -158,7 +189,6 @@ fn base64url(b: &[u8]) -> String {
 pub(crate) fn escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
-#[cfg(not(target_os = "ios"))]
 fn unescape(s: &str) -> String {
     let (b, mut out, mut i) = (s.as_bytes(), vec![], 0);
     while i < b.len() {
@@ -168,7 +198,6 @@ fn unescape(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
-#[cfg(not(target_os = "ios"))]
 fn query(target: &str, key: &str) -> Option<String> {
     target.split_once('?')?.1.split('&').filter_map(|p| p.split_once('=')).find(|p| p.0 == key).map(|p| unescape(p.1))
 }
@@ -192,9 +221,13 @@ impl Account {
     /// `vault` adalah nama di brankas sistem; kosong berarti hanya diingat selama program berjalan.
     pub fn with(server: Server, vault: &str, open: impl Fn(&str) -> Result<()> + Send + Sync + 'static) -> Account {
         let load = |n: String| if vault.is_empty() { None } else { secrets::load(&n) };
-        let client = load(format!("{vault}-klien")).and_then(|s| s.split_once(' ').and_then(|(i, k)| Client::new(i, k).ok()));
+        let client = load(format!("{vault}-klien")).and_then(|s| {
+            let (i, k) = s.split_once(' ').unwrap_or((s.as_str(), ""));
+            Client::new(i, k).ok()
+        });
         let saved = load(vault.into()).and_then(|s| serde_json::from_str(&s).ok());
-        Account { server, by_code: PONSEL, open: Box::new(open), vault: vault.into(), builtin: false, state: Mutex::new(State { client, saved, access: None }) }
+        // Android memakai device code; Windows & iOS memakai Authorization Code + PKCE (iOS via ASWebAuthenticationSession).
+        Account { server, by_code: cfg!(target_os = "android"), open: Box::new(open), vault: vault.into(), builtin: false, state: Mutex::new(State { client, saved, access: None }) }
     }
     fn keep(&self, name: &str, v: Option<&str>) -> Result<()> {
         match v {
@@ -268,10 +301,42 @@ impl Account {
         })
     }
 
-    /// Login lewat browser komputer (hanya desktop; iOS selalu memakai `login_code`).
+    /// Login OAuth 2.0 Authorization Code + PKCE native iOS memakai `ASWebAuthenticationSession`.
     #[cfg(target_os = "ios")]
-    pub fn login_browser(&self, _: &dyn Fn() -> bool) -> Result<Profile> {
-        bail!("Gunakan login kode di iOS")
+    pub fn login_browser(&self, stop: &dyn Fn() -> bool) -> Result<Profile> {
+        let c = self.client()?;
+        let prefix = c.id.strip_suffix(".apps.googleusercontent.com").context("Client ID Google tidak valid")?;
+        let scheme = format!("com.googleusercontent.apps.{prefix}");
+        let back = format!("{scheme}:/oauth2redirect");
+        let (proof, state) = (random()?, random()?);
+        let challenge = base64url(&Sha256::digest(&proof));
+        let url = format!(
+            "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}&prompt=select_account%20consent",
+            self.server.auth,
+            escape(&c.id),
+            escape(&back),
+            escape(&format!("openid email profile {DRIVE}"))
+        );
+        let cb = crate::http_ios::web_auth(&url, &scheme, stop)?;
+        ensure!(!stop(), "Dibatalkan");
+        ensure!(query(&cb, "state").as_deref() == Some(state.as_str()), "Jawaban login Google tidak cocok. Coba lagi.");
+        if let Some(e) = query(&cb, "error") {
+            return Err(Account::refusal(400, &serde_json::json!({ "error": e })));
+        }
+        let code = query(&cb, "code").context("Jawaban login Google tidak lengkap")?;
+        let mut fields = vec![
+            ("client_id", c.id.as_str()),
+            ("code", code.as_str()),
+            ("code_verifier", proof.as_str()),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", back.as_str()),
+        ];
+        if !c.secret.is_empty() {
+            fields.push(("client_secret", c.secret.as_str()));
+        }
+        let (st, v) = self.form(&self.server.token, &fields)?;
+        ensure!(st == 200, Account::refusal(st, &v));
+        self.accept(&v, stop)
     }
 
     /// Login lewat browser komputer. Menunggu sampai selesai, dibatalkan, atau 10 menit.
@@ -377,7 +442,11 @@ impl Account {
             }
             (s.saved.clone().context("Masuk dengan akun Google dulu")?, s.client.clone().context("Login Google belum disiapkan")?)
         };
-        let (st, v) = self.form(&self.server.token, &[("client_id", &client.id), ("client_secret", &client.secret), ("refresh_token", &saved.refresh), ("grant_type", "refresh_token")])?;
+        let mut fields = vec![("client_id", client.id.as_str()), ("refresh_token", saved.refresh.as_str()), ("grant_type", "refresh_token")];
+        if !client.secret.is_empty() {
+            fields.push(("client_secret", client.secret.as_str()));
+        }
+        let (st, v) = self.form(&self.server.token, &fields)?;
         let mut s = self.state.lock().unwrap();
         // Pengguna bisa saja keluar atau berganti akun selama menunggu.
         ensure!(s.saved.as_ref().is_some_and(|n| n.refresh == saved.refresh), "Akun sudah berganti");

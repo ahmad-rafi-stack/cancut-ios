@@ -390,6 +390,32 @@ void cancut_ios_copy(const char *text) {
     });
 }
 
+char *cancut_ios_paste(void) {
+    @autoreleasepool {
+        __block NSString *s = nil;
+        if ([NSThread isMainThread]) {
+            s = [UIPasteboard generalPasteboard].string;
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                s = [UIPasteboard generalPasteboard].string;
+            });
+        }
+        if (!s || s.length == 0) {
+            return NULL;
+        }
+        const char *utf8 = s.UTF8String;
+        if (!utf8) {
+            return NULL;
+        }
+        size_t len = strlen(utf8);
+        char *copy = (char *)malloc(len + 1);
+        if (copy) {
+            memcpy(copy, utf8, len + 1);
+        }
+        return copy;
+    }
+}
+
 static UIBackgroundTaskIdentifier g_bg_task = 0;
 static BOOL g_bg_init = NO;
 

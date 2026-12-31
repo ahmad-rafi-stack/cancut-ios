@@ -40,6 +40,8 @@ pub struct CloudUi {
     /// Login yang sedang ditunggu; dinyalakan untuk membatalkan.
     login: Option<Arc<AtomicBool>>,
     code: Option<Code>,
+    #[cfg(target_os = "ios")]
+    client_input: String,
     error: String,
     items: Option<Vec<Item>>,
     space: Option<Space>,
@@ -60,6 +62,8 @@ impl CloudUi {
             account,
             login: None,
             code: None,
+            #[cfg(target_os = "ios")]
+            client_input: String::new(),
             error: String::new(),
             items: None,
             space: None,
@@ -170,11 +174,11 @@ impl App {
             Err(e) => self.fail(format!("{e:#}")),
         }
     }
-    /// File JSON dari Google Cloud, untuk mengaktifkan login pertama kali.
+    /// File `.plist`/`.json` dari Google Cloud, untuk mengaktifkan login pertama kali.
     pub fn use_client(&mut self, f: &Path) {
         let r = std::fs::metadata(f).map_err(anyhow::Error::from).and_then(|m| {
-            anyhow::ensure!(m.len() < 64 << 10, "Ini bukan file JSON dari Google Cloud");
-            self.awan.account.set_client(Some(Client::from_json(&std::fs::read_to_string(f)?)?))
+            anyhow::ensure!(m.len() < 64 << 10, "Ini bukan file konfigurasi OAuth dari Google Cloud");
+            self.awan.account.set_client(Some(Client::from_file(&std::fs::read_to_string(f)?)?))
         });
         // Hapus salinan sementara file rahasia OAuth di iOS agar tidak tertinggal di disk.
         #[cfg(target_os = "ios")]
@@ -272,8 +276,24 @@ impl App {
                     self.login();
                 }
                 ui.label(RichText::new("CanCut hanya bisa melihat nama, email, dan foldernya sendiri di Google Drive Anda.").color(c.dim).small());
-                if self.awan.account.own_client() && ui.button("Ganti file JSON…").clicked() {
-                    self.ask(Want::Client);
+                if self.awan.account.own_client() {
+                    #[cfg(not(target_os = "ios"))]
+                    if ui.button("Ganti file JSON…").clicked() {
+                        self.ask(Want::Client);
+                    }
+                    #[cfg(target_os = "ios")]
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Ganti Client ID…").clicked() {
+                            if let Err(e) = self.awan.account.set_client(None) {
+                                self.awan.error = format!("{e:#}");
+                            } else {
+                                self.awan.error.clear();
+                            }
+                        }
+                        if ui.button("Pilih file .plist / .json…").clicked() {
+                            self.ask(Want::Client);
+                        }
+                    });
                 }
             }
             if !self.awan.error.is_empty() {
@@ -321,20 +341,61 @@ impl App {
         let c = pal(ui.ctx());
         ui.label(bold("Login Google belum diaktifkan"));
         ui.label(RichText::new("Pemilik CanCut mendaftarkannya sekali di Google Cloud:").color(c.dim));
-        for t in [
-            "1. Buat proyek, lalu aktifkan Google Drive API.".to_string(),
-            "2. Di Google Auth Platform isi nama aplikasi, lalu tekan Publish app.".into(),
-            format!("3. Di Clients buat client berjenis {}, lalu unduh file JSON-nya.", Client::kind()),
-            "4. Pilih file JSON itu di sini.".into(),
-        ] {
+        let steps = if cfg!(target_os = "ios") {
+            [
+                "1. Buat proyek, lalu aktifkan Google Drive API.".to_string(),
+                "2. Di Google Auth Platform isi nama aplikasi, lalu tekan Publish app.".into(),
+                format!("3. Di Clients buat client berjenis {}, lalu salin Client ID atau unduh file .plist-nya.", Client::kind()),
+                "4. Tempel Client ID di bawah, atau pilih file .plist / .json.".into(),
+            ]
+        } else {
+            [
+                "1. Buat proyek, lalu aktifkan Google Drive API.".to_string(),
+                "2. Di Google Auth Platform isi nama aplikasi, lalu tekan Publish app.".into(),
+                format!("3. Di Clients buat client berjenis {}, lalu unduh file JSON-nya.", Client::kind()),
+                "4. Pilih file JSON itu di sini.".into(),
+            ]
+        };
+        for t in steps {
             ui.label(t);
+        }
+        #[cfg(target_os = "ios")]
+        {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Tempel Client ID iOS (opsional):").color(c.dim).small());
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 148.0).max(110.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.awan.client_input)
+                        .hint_text("123456-xxx.apps.googleusercontent.com")
+                        .desired_width(w),
+                );
+                if ui.button("Tempel").clicked()
+                    && let Some(t) = crate::sistem::paste_text()
+                {
+                    self.awan.client_input = t.trim().into();
+                }
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.add_enabled(!self.awan.client_input.trim().is_empty(), egui::Button::new("Simpan")).clicked() || enter)
+                    && !self.awan.client_input.trim().is_empty()
+                {
+                    match Client::from_id(&self.awan.client_input).and_then(|cl| self.awan.account.set_client(Some(cl))) {
+                        Ok(()) => {
+                            self.awan.client_input.clear();
+                            self.awan.error.clear();
+                        }
+                        Err(e) => self.awan.error = format!("{e:#}"),
+                    }
+                }
+            });
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui.button(format!("{} Buka Google Cloud", ic::ARROW_SQUARE_OUT)).clicked() {
                 self.browse("https://console.cloud.google.com/auth/clients");
             }
-            if ui.add(egui::Button::new(bold("Pilih file JSON…").color(c.on_accent)).fill(c.accent)).clicked() {
+            let pick_label = if cfg!(target_os = "ios") { "Pilih file .plist / .json…" } else { "Pilih file JSON…" };
+            if ui.add(egui::Button::new(bold(pick_label).color(c.on_accent)).fill(c.accent)).clicked() {
                 self.ask(Want::Client);
             }
         });

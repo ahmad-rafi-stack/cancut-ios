@@ -1,12 +1,17 @@
 // Jembatan HTTP native iOS (ARC, NSURLSession, iOS 15.0+).
 // Dipakai untuk Google OAuth Device Flow, Google Drive Resumable Sync (Tahap 2A),
 // serta pengunduhan model whisper.cpp di Tahap 2C — tanpa ureq/aws-lc/ring di iOS.
+#import <AuthenticationServices/AuthenticationServices.h>
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#import <UIKit/UIKit.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+extern UIWindow *cancut_ios_active_window(void);
 
 typedef int (*CanCutHttpCancelCb)(void *ctx);
 typedef void (*CanCutHttpProgressCb)(void *ctx, uint64_t sent_bytes);
@@ -586,6 +591,127 @@ int cancut_ios_http_download(
         if (delegate.statusCode <= 0) {
             write_err(err_buf, err_cap, @"Server tidak memberi jawaban HTTP");
             return 0;
+        }
+        return 1;
+    }
+}
+
+// ---------- OAuth PKCE Native iOS (ASWebAuthenticationSession & SecRandom) ----------
+
+int cancut_ios_random_bytes(uint8_t *buf, size_t len) {
+    if (!buf || len == 0) {
+        return 0;
+    }
+    return SecRandomCopyBytes(kSecRandomDefault, len, buf) == errSecSuccess ? 1 : 0;
+}
+
+@interface CanCutAuthAnchor : NSObject <ASWebAuthenticationPresentationContextProviding>
+@end
+
+@implementation CanCutAuthAnchor
+- (ASPresentationAnchor)presentationAnchorForWebAuthenticationSession:(ASWebAuthenticationSession *)session {
+    (void)session;
+    return cancut_ios_active_window();
+}
+@end
+
+/// Buka `ASWebAuthenticationSession` untuk OAuth 2.0 Authorization Code + PKCE native iOS.
+/// `prefersEphemeralWebBrowserSession = NO` agar memakai sesi Google yang sudah masuk di Safari.
+/// Mengembalikan 1 jika callback URL diterima (`*out_callback_url` dibebaskan dengan `cancut_ios_net_free`), 0 jika batal/gagal.
+int cancut_ios_web_auth(
+    const char *url_cstr,
+    const char *scheme_cstr,
+    CanCutHttpCancelCb cancel_cb,
+    void *cb_ctx,
+    char **out_callback_url,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (out_callback_url) {
+        *out_callback_url = NULL;
+    }
+    @autoreleasepool {
+        NSString *urlStr = ns_from_cstr(url_cstr);
+        NSString *scheme = ns_from_cstr(scheme_cstr);
+        NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
+        if (!url || !scheme) {
+            write_err(err_buf, err_cap, @"Alamat login Google tidak valid");
+            return 0;
+        }
+
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block NSString *resultURL = nil;
+        __block NSString *resultErr = nil;
+        __block ASWebAuthenticationSession *session = nil;
+        __block CanCutAuthAnchor *anchor = [CanCutAuthAnchor new];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            session = [[ASWebAuthenticationSession alloc] initWithURL:url
+                                                    callbackURLScheme:scheme
+                                                    completionHandler:^(NSURL * _Nullable callbackURL, NSError * _Nullable error) {
+                if (callbackURL) {
+                    resultURL = callbackURL.absoluteString;
+                } else if (error) {
+                    if ([error.domain isEqualToString:ASWebAuthenticationSessionErrorDomain] &&
+                        error.code == ASWebAuthenticationSessionErrorCodeCanceledLogin) {
+                        resultErr = @"Dibatalkan";
+                    } else {
+                        resultErr = error.localizedDescription ?: @"Login Google gagal";
+                    }
+                } else {
+                    resultErr = @"Login Google tidak mengembalikan jawaban";
+                }
+                dispatch_semaphore_signal(done);
+            }];
+            session.presentationContextProvider = anchor;
+            session.prefersEphemeralWebBrowserSession = NO;
+            if (![session start]) {
+                resultErr = @"Halaman login Google tidak bisa dibuka";
+                dispatch_semaphore_signal(done);
+            }
+        });
+
+        BOOL cancelled = NO;
+        for (;;) {
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC))) == 0) {
+                break;
+            }
+            if (cancel_cb && cancel_cb(cb_ctx)) {
+                cancelled = YES;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [session cancel];
+                });
+                dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+                break;
+            }
+        }
+
+        // Bebaskan referensi session & anchor di main queue setelah selesai.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            session = nil;
+            anchor = nil;
+        });
+
+        if (cancelled) {
+            write_err(err_buf, err_cap, @"Dibatalkan");
+            return 0;
+        }
+        if (!resultURL || resultURL.length == 0) {
+            write_err(err_buf, err_cap, resultErr ?: @"Login Google dibatalkan");
+            return 0;
+        }
+        const char *utf8 = resultURL.UTF8String;
+        size_t len = strlen(utf8);
+        char *copy = (char *)malloc(len + 1);
+        if (!copy) {
+            write_err(err_buf, err_cap, @"Memori tidak cukup");
+            return 0;
+        }
+        memcpy(copy, utf8, len + 1);
+        if (out_callback_url) {
+            *out_callback_url = copy;
+        } else {
+            free(copy);
         }
         return 1;
     }

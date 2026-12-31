@@ -143,6 +143,7 @@ def main():
         "Security",
         "Accelerate",
         "UniformTypeIdentifiers",
+        "AuthenticationServices",
     ]
     clang_cmd = [
         "xcrun", "--sdk", "iphoneos", "clang",

@@ -522,7 +522,7 @@ void cancut_ios_pick(const char *kind, int many) {
             [vc presentViewController:picker animated:YES completion:nil];
         } else {
             NSArray<UTType *> *types = [k isEqualToString:@"json"]
-                ? @[ UTTypeJSON, UTTypePlainText, UTTypeItem ]
+                ? @[ UTTypePropertyList, UTTypeXML, UTTypeJSON, UTTypePlainText, UTTypeItem ]
                 : @[ UTTypeItem ];
             UIDocumentPickerViewController *doc = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
             doc.allowsMultipleSelection = (many != 0);
