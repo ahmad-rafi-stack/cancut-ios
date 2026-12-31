@@ -320,10 +320,15 @@ void cancut_ios_copy(const char *text) {
     });
 }
 
-static UIBackgroundTaskIdentifier g_bg_task = UIBackgroundTaskInvalid;
+static UIBackgroundTaskIdentifier g_bg_task = 0;
+static BOOL g_bg_init = NO;
 
 void cancut_ios_busy(int on) {
     run_main(^{
+        if (!g_bg_init) {
+            g_bg_task = UIBackgroundTaskInvalid;
+            g_bg_init = YES;
+        }
         UIApplication *app = [UIApplication sharedApplication];
         app.idleTimerDisabled = (on != 0);
         if (on) {
