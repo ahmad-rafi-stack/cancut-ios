@@ -65,6 +65,7 @@ impl Format {
         !matches!(self, Format::Mp3 | Format::M4a | Format::Wav | Format::Flac)
     }
     /// Pengodean suara untuk hasil yang hanya berisi suara.
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn sound(self, c: &mut Command, kbps: u32) {
         let k = format!("{kbps}k");
         match self {

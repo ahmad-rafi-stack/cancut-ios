@@ -332,6 +332,15 @@ impl Compositor {
         use wgpu::TextureUsages as U;
         new_texture(&self.device, w, h, FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC)
     }
+    /// Kosongkan cache tekstur GPU sementara (dipanggil saat iOS mengirim peringatan memori rendah).
+    pub fn trim(&mut self) {
+        self.slots.clear();
+        self.groups.clear();
+        self.back = None;
+        self.small = None;
+        self.scratch = None;
+        self.helpers += 1;
+    }
 
     pub fn render(&mut self, items: &[Item], bg: [u8; 3], target: &wgpu::Texture) {
         self.tick();

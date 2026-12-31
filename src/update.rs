@@ -28,6 +28,7 @@ impl Device {
             Device::Android => "pembaruan-android.json",
         }
     }
+    #[cfg(not(target_os = "ios"))]
     fn ext(self) -> &'static str {
         match self {
             Device::Windows => ".exe",
@@ -56,6 +57,7 @@ pub struct Release {
     pub notes: String,
 }
 /// Isi rilis disimpan sebagai teks utuh supaya yang diperiksa persis yang ditandatangani.
+#[cfg(not(target_os = "ios"))]
 #[derive(Serialize, Deserialize)]
 struct Signed {
     release: String,

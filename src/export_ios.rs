@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn cancut_ios_decoder_open(path: *const c_char, start_secs: f64, target_w: u32, target_h: u32, target_fps: f64, err_buf: *mut c_char, err_cap: usize) -> *mut c_void;
-    fn cancut_ios_decoder_next(handle: *mut c_void, dst_nv12: *mut u8, dst_len: usize, err_buf: *mut c_char, err_cap: usize) -> c_int;
+    fn cancut_ios_decoder_next(handle: *mut c_void, dst_nv12: *mut u8, dst_len: usize, out_pts_secs: *mut f64, err_buf: *mut c_char, err_cap: usize) -> c_int;
     fn cancut_ios_decoder_close(handle: *mut c_void);
 
     fn cancut_ios_writer_open(out_path: *const c_char, is_mov: c_int, w: u32, h: u32, fps: u32, video_kbps: u32, audio_kbps: u32, is_hevc: c_int, has_audio: c_int, err_buf: *mut c_char, err_cap: usize) -> *mut c_void;
@@ -48,6 +48,7 @@ pub struct IosDecoder {
     w: u32,
     h: u32,
     next: usize,
+    cur_pts: Option<f64>,
     cur: Option<Arc<Nv12>>,
     ended: bool,
 }
@@ -65,21 +66,24 @@ impl IosDecoder {
         if handle.is_null() {
             bail!("{} tidak bisa dibaca: {}", m.name, err_str(&err));
         }
-        Ok(IosDecoder { handle, fps, w, h, next: first, cur: None, ended: false })
+        Ok(IosDecoder { handle, fps, w, h, next: first, cur_pts: None, cur: None, ended: false })
     }
 
     pub fn frame(&mut self, t: Ticks, name: &str) -> Result<Arc<Nv12>> {
-        let want = (secs(t.max(0)) * self.fps + 1e-3).floor() as usize;
+        let target = secs(t.max(0));
+        let half = 0.5 / self.fps;
         let size = (self.w as usize) * (self.h as usize) * 3 / 2;
-        while !self.ended && (self.cur.is_none() || self.next <= want) {
+        while !self.ended && (self.cur.is_none() || self.cur_pts.is_none_or(|pts| pts + half < target)) {
             let mut buf = self.cur.take().and_then(Arc::into_inner).map(|old| old.data).unwrap_or_else(|| vec![0u8; size]);
             if buf.len() != size {
                 buf.resize(size, 0);
             }
+            let mut pts = -1.0f64;
             let mut err = [0u8; 512];
-            let r = unsafe { cancut_ios_decoder_next(self.handle, buf.as_mut_ptr(), buf.len(), err.as_mut_ptr().cast(), err.len()) };
+            let r = unsafe { cancut_ios_decoder_next(self.handle, buf.as_mut_ptr(), buf.len(), &mut pts, err.as_mut_ptr().cast(), err.len()) };
             match r {
                 1 => {
+                    self.cur_pts = Some(if pts >= 0.0 && pts.is_finite() { pts } else { self.next as f64 / self.fps });
                     self.cur = Some(Arc::new(Nv12 { id: IOS_NV_ID.fetch_add(1, Relaxed), w: self.w, h: self.h, data: buf }));
                     self.next += 1;
                 }
@@ -314,6 +318,7 @@ pub fn encode_ios(
     let is_mov = part.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
     let is_hevc = s.codec == Codec::Hevc;
     let has_audio = std::fs::metadata(wav).is_ok_and(|m| m.len() >= 8);
+    crate::sistem::log(&format!("ekspor iOS mulai: {w}x{h} {}fps, {frames} frame, audio={has_audio}", s.fps));
 
     let mut r = match gpu {
         Some((dev, q)) => {
@@ -402,6 +407,8 @@ pub fn encode_ios(
 
     for i in 0..frames {
         pr.check()?;
+        // Jangan pernah kirim command Metal saat aplikasi di latar belakang (mencegah kill GPU iOS).
+        crate::sistem::wait_foreground(&pr.cancel)?;
         if last_disk.elapsed().as_secs() >= 2 {
             last_disk = Instant::now();
             if free_bytes(&s.path).is_some_and(|f| f < 100_000_000) {
@@ -425,6 +432,7 @@ pub fn encode_ios(
 
     while !busy.is_empty() {
         pr.check()?;
+        crate::sistem::wait_foreground(&pr.cancel)?;
         let _ = drain_one(&r, &mut busy, &mut nv12, &mut writer, &mut audio, &mut sent)?;
     }
 
@@ -441,5 +449,6 @@ pub fn encode_ios(
 
     *pr.stage.lock().unwrap() = "Menyimpan video MP4".into();
     writer.finish(false)?;
+    crate::sistem::log(&format!("ekspor iOS selesai: {w}x{h} ({frames} frame)"));
     Ok((w, h))
 }

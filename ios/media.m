@@ -48,6 +48,22 @@ static void write_err(char *buf, size_t cap, NSString *msg) {
     buf[n] = '\0';
 }
 
+static NSString *ns_from_cstr(const char *s) {
+    if (!s || s[0] == '\0') {
+        return nil;
+    }
+    return [NSString stringWithUTF8String:s];
+}
+
+static NSObject *import_lock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [NSObject new];
+    });
+    return lock;
+}
+
 static NSString *media_import_dir(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
     NSString *dir = [docs stringByAppendingPathComponent:@"media"];
@@ -68,16 +84,52 @@ static NSString *sanitize_filename(NSString *name) {
     return clean.length > 0 ? clean : @"media";
 }
 
-/// Salin file sementara dari picker ke `<Documents>/media/` (memakai APFS clonefile bila satu volume).
-static NSString *import_file_url(NSURL *srcURL, NSString *suggestedName, NSError **outErr) {
+/// Pindahkan file temp ke nama unik di `<Documents>/media/` secara thread-safe (tanpa race multi-select).
+static NSString *commit_temp_file(NSURL *tmpURL, NSString *baseName, NSError **outErr) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = media_import_dir();
+    NSString *clean = sanitize_filename(baseName);
+    NSString *stem = [clean stringByDeletingPathExtension];
+    NSString *ext = [clean pathExtension];
+    if (stem.length == 0) {
+        stem = @"media";
+    }
+
+    @synchronized(import_lock()) {
+        NSString *dstPath = [dir stringByAppendingPathComponent:clean];
+        for (int n = 2; [fm fileExistsAtPath:dstPath]; n++) {
+            NSString *alt = ext.length > 0
+                ? [NSString stringWithFormat:@"%@-%d.%@", stem, n, ext]
+                : [NSString stringWithFormat:@"%@-%d", stem, n];
+            dstPath = [dir stringByAppendingPathComponent:alt];
+        }
+        NSURL *dstURL = [NSURL fileURLWithPath:dstPath];
+        if (![fm moveItemAtURL:tmpURL toURL:dstURL error:outErr]) {
+            [fm removeItemAtURL:tmpURL error:nil];
+            return nil;
+        }
+        return dstPath;
+    }
+}
+
+/// Salin file sementara dari picker ke `<Documents>/media/` lewat file `.part` unik + commit atomik.
+static NSString *import_file_url(NSURL *srcURL, NSString *suggestedName, NSString *fallbackExt, NSError **outErr) {
+    if (!srcURL || !srcURL.path) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"CanCutMedia" code:1 userInfo:@{ NSLocalizedDescriptionKey: @"Lokasi file sumber kosong" }];
+        }
+        return nil;
+    }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSDictionary *srcAttr = [fm attributesOfItemAtPath:srcURL.path error:outErr];
     if (!srcAttr) {
         return nil;
     }
-    unsigned long long srcSize = [srcAttr fileSize];
 
     NSString *ext = srcURL.pathExtension;
+    if (ext.length == 0 && fallbackExt.length > 0) {
+        ext = fallbackExt;
+    }
     NSString *baseName = srcURL.lastPathComponent;
     if (suggestedName && suggestedName.length > 0) {
         if (ext.length > 0 && ![suggestedName.lowercaseString hasSuffix:[@"." stringByAppendingString:ext.lowercaseString]]) {
@@ -85,94 +137,264 @@ static NSString *import_file_url(NSURL *srcURL, NSString *suggestedName, NSError
         } else {
             baseName = suggestedName;
         }
+    } else if (ext.length > 0 && baseName.pathExtension.length == 0) {
+        baseName = [baseName stringByAppendingPathExtension:ext];
     }
-    baseName = sanitize_filename(baseName);
 
     NSString *dir = media_import_dir();
-    NSString *dstPath = [dir stringByAppendingPathComponent:baseName];
-    for (int n = 2; [fm fileExistsAtPath:dstPath]; n++) {
-        NSDictionary *a = [fm attributesOfItemAtPath:dstPath error:nil];
-        if (a && [a fileSize] == srcSize) {
-            return dstPath;
-        }
-        NSString *alt = [NSString stringWithFormat:@"%d-%@", n, baseName];
-        dstPath = [dir stringByAppendingPathComponent:alt];
-    }
-
-    NSURL *dstURL = [NSURL fileURLWithPath:dstPath];
-    if (![fm copyItemAtURL:srcURL toURL:dstURL error:outErr]) {
+    NSString *tmpName = [NSString stringWithFormat:@".part-%@.%@", NSUUID.UUID.UUIDString, ext.length > 0 ? ext : @"tmp"];
+    NSURL *tmpURL = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:tmpName]];
+    if (![fm copyItemAtURL:srcURL toURL:tmpURL error:outErr]) {
+        [fm removeItemAtURL:tmpURL error:nil];
         return nil;
     }
-    return dstPath;
+    return commit_temp_file(tmpURL, baseName, outErr);
+}
+
+/// Fallback bila `loadFileRepresentation` gagal pada foto (mis. Live Photo / edited / iCloud tertentu):
+/// tulis `UIImage` sebagai PNG (bila ber-alpha) atau JPEG berkualitas tinggi.
+static BOOL image_has_alpha(UIImage *img) {
+    CGImageRef cg = img.CGImage;
+    if (!cg) {
+        return NO;
+    }
+    CGImageAlphaInfo info = CGImageGetAlphaInfo(cg);
+    return info == kCGImageAlphaFirst || info == kCGImageAlphaLast || info == kCGImageAlphaPremultipliedFirst || info == kCGImageAlphaPremultipliedLast;
+}
+
+static NSString *import_uiimage_fallback(UIImage *img, NSString *suggestedName, NSError **outErr) {
+    if (!img) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"CanCutMedia" code:2 userInfo:@{ NSLocalizedDescriptionKey: @"Foto tidak bisa dimuat dari galeri" }];
+        }
+        return nil;
+    }
+    BOOL png = image_has_alpha(img);
+    NSData *data = png ? UIImagePNGRepresentation(img) : UIImageJPEGRepresentation(img, 0.92);
+    if (!data || data.length == 0) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"CanCutMedia" code:3 userInfo:@{ NSLocalizedDescriptionKey: @"Foto gagal dikodekan" }];
+        }
+        return nil;
+    }
+    NSString *ext = png ? @"png" : @"jpg";
+    NSString *stem = (suggestedName && suggestedName.length > 0) ? [suggestedName stringByDeletingPathExtension] : @"foto";
+    NSString *baseName = [stem stringByAppendingPathExtension:ext];
+    NSString *dir = media_import_dir();
+    NSURL *tmpURL = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@".part-%@.%@", NSUUID.UUID.UUIDString, ext]]];
+    if (![data writeToURL:tmpURL options:NSDataWritingAtomic error:outErr]) {
+        [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:nil];
+        return nil;
+    }
+    return commit_temp_file(tmpURL, baseName, outErr);
+}
+
+/// Cari UTI konkret terbaik dari `registeredTypeIdentifiers` yang sesuai `baseType`.
+static NSString *pick_concrete_uti(NSItemProvider *prov, UTType *baseType) {
+    for (NSString *tid in prov.registeredTypeIdentifiers) {
+        if ([tid isEqualToString:@"com.apple.live-photo-bundle"]) {
+            continue;
+        }
+        UTType *u = [UTType typeWithIdentifier:tid];
+        if (!u) {
+            continue;
+        }
+        if ([u isEqual:UTTypeLivePhoto]) {
+            continue;
+        }
+        if ([u conformsToType:baseType]) {
+            return tid;
+        }
+    }
+    return nil;
+}
+
+static NSString *ext_for_uti(NSString *tid) {
+    if (!tid) {
+        return nil;
+    }
+    UTType *u = [UTType typeWithIdentifier:tid];
+    return u.preferredFilenameExtension;
 }
 
 // ---------- Pemilih Galeri (PHPicker) & File (UIDocumentPicker) ----------
 
 @interface CanCutPickerDelegate : NSObject <PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate>
+@property (nonatomic, copy) NSString *pickKind;
+@property (nonatomic, assign) BOOL finished;
 @end
 
-static CanCutPickerDelegate *g_picker = nil;
+static NSMutableSet<CanCutPickerDelegate *> *active_pickers(void) {
+    static NSMutableSet<CanCutPickerDelegate *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSMutableSet set];
+    });
+    return set;
+}
 
 @implementation CanCutPickerDelegate
 
+- (void)finishWithPaths:(NSArray<NSString *> *)paths errorMessage:(NSString *)errMsg {
+    @synchronized(self) {
+        if (self.finished) {
+            return;
+        }
+        self.finished = YES;
+    }
+    cancut_ios_kabar("impor-selesai", "");
+    if (errMsg && errMsg.length > 0) {
+        NSLog(@"[CanCut] PHPicker/File error: %@", errMsg);
+        cancut_ios_kabar("gagal", errMsg.UTF8String);
+    }
+    NSString *joined = paths.count > 0 ? [paths componentsJoinedByString:@"\n"] : @"";
+    cancut_ios_kabar("terpilih", joined.UTF8String);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [active_pickers() removeObject:self];
+    });
+}
+
 - (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
     (void)presentationController;
-    cancut_ios_kabar("terpilih", "");
-    g_picker = nil;
+    [self finishWithPaths:@[] errorMessage:nil];
+}
+
+- (void)loadProvider:(NSItemProvider *)prov
+             wantImg:(BOOL)wantImg
+             typeIds:(NSArray<NSString *> *)typeIds
+               index:(NSUInteger)idx
+           suggested:(NSString *)suggested
+          completion:(void (^)(NSString *copiedPath, NSString *errText))done {
+    if (idx < typeIds.count) {
+        NSString *tid = typeIds[idx];
+        NSString *fallbackExt = ext_for_uti(tid);
+        [prov loadFileRepresentationForTypeIdentifier:tid completionHandler:^(NSURL *url, NSError *err) {
+            @autoreleasepool {
+                if (url && !err) {
+                    NSError *copyErr = nil;
+                    NSString *copied = import_file_url(url, suggested, fallbackExt, &copyErr);
+                    if (copied) {
+                        done(copied, nil);
+                        return;
+                    }
+                    NSLog(@"[CanCut] import_file_url gagal (%@): %@", tid, copyErr.localizedDescription);
+                    if (idx + 1 < typeIds.count || wantImg) {
+                        [self loadProvider:prov wantImg:wantImg typeIds:typeIds index:idx + 1 suggested:suggested completion:done];
+                        return;
+                    }
+                    done(nil, copyErr.localizedDescription ?: @"Gagal menyalin file dari galeri");
+                    return;
+                }
+                NSLog(@"[CanCut] loadFileRepresentation gagal (%@): %@", tid, err.localizedDescription);
+                if (idx + 1 < typeIds.count || wantImg) {
+                    [self loadProvider:prov wantImg:wantImg typeIds:typeIds index:idx + 1 suggested:suggested completion:done];
+                    return;
+                }
+                done(nil, err.localizedDescription ?: @"File tidak bisa dibaca dari galeri");
+            }
+        }];
+        return;
+    }
+
+    // Fallback terakhir khusus foto: muat sebagai UIImage lalu simpan ke Documents/media.
+    if (wantImg && [prov canLoadObjectOfClass:[UIImage class]]) {
+        [prov loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> obj, NSError *err) {
+            @autoreleasepool {
+                if ([obj isKindOfClass:[UIImage class]] && !err) {
+                    NSError *copyErr = nil;
+                    NSString *copied = import_uiimage_fallback((UIImage *)obj, suggested, &copyErr);
+                    if (copied) {
+                        done(copied, nil);
+                        return;
+                    }
+                    done(nil, copyErr.localizedDescription ?: @"Gagal menyimpan foto dari galeri");
+                    return;
+                }
+                done(nil, err.localizedDescription ?: @"Foto tidak bisa dibaca dari galeri (periksa koneksi iCloud)");
+            }
+        }];
+        return;
+    }
+
+    done(nil, @"Format media dari galeri tidak didukung iOS");
 }
 
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [picker dismissViewControllerAnimated:YES completion:nil];
     if (results.count == 0) {
-        cancut_ios_kabar("terpilih", "");
-        g_picker = nil;
+        [self finishWithPaths:@[] errorMessage:nil];
         return;
     }
 
     NSUInteger count = results.count;
+    NSString *countMsg = [NSString stringWithFormat:@"%lu", (unsigned long)count];
+    cancut_ios_kabar("impor-mulai", countMsg.UTF8String);
+
     NSMutableArray<id> *slots = [NSMutableArray arrayWithCapacity:count];
     for (NSUInteger i = 0; i < count; i++) {
         [slots addObject:[NSNull null]];
     }
     NSMutableArray<NSString *> *errors = [NSMutableArray array];
     dispatch_group_t group = dispatch_group_create();
+    BOOL photoOnly = [self.pickKind isEqualToString:@"foto"];
 
     for (NSUInteger i = 0; i < count; i++) {
         PHPickerResult *res = results[i];
         NSItemProvider *prov = res.itemProvider;
-        NSString *typeId = nil;
-        if ([prov hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
-            typeId = UTTypeMovie.identifier;
-        } else if ([prov hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
-            typeId = UTTypeImage.identifier;
-        } else if ([prov hasItemConformingToTypeIdentifier:UTTypeAudio.identifier]) {
-            typeId = UTTypeAudio.identifier;
-        } else {
-            typeId = prov.registeredTypeIdentifiers.firstObject;
+        BOOL isLivePhoto = [prov hasItemConformingToTypeIdentifier:UTTypeLivePhoto.identifier];
+        BOOL hasMovie = [prov hasItemConformingToTypeIdentifier:UTTypeMovie.identifier];
+        BOOL hasImage = [prov hasItemConformingToTypeIdentifier:UTTypeImage.identifier];
+        BOOL hasAudio = [prov hasItemConformingToTypeIdentifier:UTTypeAudio.identifier];
+
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+        BOOL wantImg = NO;
+
+        if (!photoOnly && hasMovie && !isLivePhoto) {
+            NSString *concrete = pick_concrete_uti(prov, UTTypeMovie);
+            if (concrete) {
+                [candidates addObject:concrete];
+            }
+            if (![candidates containsObject:UTTypeMovie.identifier]) {
+                [candidates addObject:UTTypeMovie.identifier];
+            }
+        } else if (hasImage || isLivePhoto) {
+            wantImg = YES;
+            NSString *concrete = pick_concrete_uti(prov, UTTypeImage);
+            if (concrete) {
+                [candidates addObject:concrete];
+            }
+            if (![candidates containsObject:UTTypeImage.identifier]) {
+                [candidates addObject:UTTypeImage.identifier];
+            }
+        } else if (hasAudio) {
+            NSString *concrete = pick_concrete_uti(prov, UTTypeAudio);
+            if (concrete) {
+                [candidates addObject:concrete];
+            }
+            if (![candidates containsObject:UTTypeAudio.identifier]) {
+                [candidates addObject:UTTypeAudio.identifier];
+            }
+        } else if (prov.registeredTypeIdentifiers.firstObject) {
+            [candidates addObject:prov.registeredTypeIdentifiers.firstObject];
         }
-        if (!typeId) {
+
+        if (candidates.count == 0 && !wantImg) {
+            @synchronized(errors) {
+                [errors addObject:@"Item galeri tidak memiliki format yang dikenali"];
+            }
             continue;
         }
+
         NSString *suggested = prov.suggestedName;
         dispatch_group_enter(group);
-        [prov loadFileRepresentationForTypeIdentifier:typeId completionHandler:^(NSURL *url, NSError *err) {
-            @autoreleasepool {
-                if (url && !err) {
-                    NSError *copyErr = nil;
-                    NSString *copied = import_file_url(url, suggested, &copyErr);
-                    if (copied) {
-                        @synchronized(slots) {
-                            slots[i] = copied;
-                        }
-                    } else {
-                        @synchronized(errors) {
-                            [errors addObject:copyErr.localizedDescription ?: @"Gagal menyalin file dari galeri"];
-                        }
-                    }
-                } else {
-                    @synchronized(errors) {
-                        [errors addObject:err.localizedDescription ?: @"File tidak bisa dibaca dari galeri"];
-                    }
+        [self loadProvider:prov wantImg:wantImg typeIds:candidates index:0 suggested:suggested completion:^(NSString *copiedPath, NSString *errText) {
+            if (copiedPath) {
+                @synchronized(slots) {
+                    slots[i] = copiedPath;
+                }
+            } else {
+                @synchronized(errors) {
+                    [errors addObject:errText ?: @"File tidak bisa dibuka dari galeri"];
                 }
             }
             dispatch_group_leave(group);
@@ -182,68 +404,80 @@ static CanCutPickerDelegate *g_picker = nil;
     dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             NSMutableArray<NSString *> *paths = [NSMutableArray array];
-            for (id item in slots) {
-                if ([item isKindOfClass:[NSString class]]) {
-                    [paths addObject:(NSString *)item];
+            @synchronized(slots) {
+                for (id item in slots) {
+                    if ([item isKindOfClass:[NSString class]]) {
+                        [paths addObject:(NSString *)item];
+                    }
                 }
             }
-            if (errors.count > 0) {
-                NSString *msg = [NSString stringWithFormat:@"Sebagian file tidak bisa dibuka: %@", errors.firstObject];
-                cancut_ios_kabar("gagal", msg.UTF8String);
+            NSString *errMsg = nil;
+            @synchronized(errors) {
+                if (errors.count > 0) {
+                    if (paths.count == 0) {
+                        errMsg = [NSString stringWithFormat:@"%lu file gagal diimpor: %@", (unsigned long)errors.count, errors.firstObject];
+                    } else {
+                        errMsg = [NSString stringWithFormat:@"%lu dari %lu file gagal diimpor: %@", (unsigned long)errors.count, (unsigned long)count, errors.firstObject];
+                    }
+                }
             }
-            NSString *joined = [paths componentsJoinedByString:@"\n"];
-            cancut_ios_kabar("terpilih", joined.UTF8String);
+            [self finishWithPaths:paths errorMessage:errMsg];
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            g_picker = nil;
-        });
     });
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     (void)controller;
+    if (urls.count == 0) {
+        [self finishWithPaths:@[] errorMessage:nil];
+        return;
+    }
+    NSString *countMsg = [NSString stringWithFormat:@"%lu", (unsigned long)urls.count];
+    cancut_ios_kabar("impor-mulai", countMsg.UTF8String);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             NSMutableArray<NSString *> *paths = [NSMutableArray array];
+            NSMutableArray<NSString *> *errors = [NSMutableArray array];
             for (NSURL *u in urls) {
                 BOOL scoped = [u startAccessingSecurityScopedResource];
                 NSError *err = nil;
-                NSString *copied = import_file_url(u, nil, &err);
+                NSString *copied = import_file_url(u, nil, nil, &err);
                 if (scoped) {
                     [u stopAccessingSecurityScopedResource];
                 }
                 if (copied) {
                     [paths addObject:copied];
-                } else if (err) {
-                    cancut_ios_kabar("gagal", err.localizedDescription.UTF8String);
+                } else {
+                    [errors addObject:err.localizedDescription ?: @"File tidak bisa disalin"];
                 }
             }
-            NSString *joined = [paths componentsJoinedByString:@"\n"];
-            cancut_ios_kabar("terpilih", joined.UTF8String);
+            NSString *errMsg = errors.count > 0
+                ? [NSString stringWithFormat:@"%lu file gagal dibuka: %@", (unsigned long)errors.count, errors.firstObject]
+                : nil;
+            [self finishWithPaths:paths errorMessage:errMsg];
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            g_picker = nil;
-        });
     });
 }
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     (void)controller;
-    cancut_ios_kabar("terpilih", "");
-    g_picker = nil;
+    [self finishWithPaths:@[] errorMessage:nil];
 }
 
 @end
 
 void cancut_ios_pick(const char *kind, int many) {
-    NSString *k = kind ? [NSString stringWithUTF8String:kind] : @"media";
+    NSString *k = ns_from_cstr(kind) ?: @"media";
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *vc = cancut_ios_top_vc();
         if (!vc) {
             cancut_ios_kabar("gagal", "Jendela iOS belum siap.");
+            cancut_ios_kabar("terpilih", "");
             return;
         }
-        g_picker = [CanCutPickerDelegate new];
+        CanCutPickerDelegate *delegate = [CanCutPickerDelegate new];
+        delegate.pickKind = k;
+        [active_pickers() addObject:delegate];
         if ([k isEqualToString:@"media"] || [k isEqualToString:@"foto"]) {
             PHPickerConfiguration *cfg = [[PHPickerConfiguration alloc] init];
             cfg.selectionLimit = many ? 0 : 1;
@@ -255,14 +489,14 @@ void cancut_ios_pick(const char *kind, int many) {
                 cfg.filter = [PHPickerFilter anyFilterMatchingSubfilters:@[ PHPickerFilter.videosFilter, PHPickerFilter.imagesFilter ]];
             }
             PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:cfg];
-            picker.delegate = g_picker;
-            picker.presentationController.delegate = g_picker;
+            picker.delegate = delegate;
+            picker.presentationController.delegate = delegate;
             [vc presentViewController:picker animated:YES completion:nil];
         } else {
             UIDocumentPickerViewController *doc = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeItem ] asCopy:YES];
             doc.allowsMultipleSelection = (many != 0);
-            doc.delegate = g_picker;
-            doc.presentationController.delegate = g_picker;
+            doc.delegate = delegate;
+            doc.presentationController.delegate = delegate;
             [vc presentViewController:doc animated:YES completion:nil];
         }
     });
@@ -277,17 +511,21 @@ int cancut_ios_probe(const char *path, CanCutMediaInfo *out, char *err_buf, size
     }
     memset(out, 0, sizeof(*out));
     @autoreleasepool {
-        NSString *p = [NSString stringWithUTF8String:path];
+        NSString *p = ns_from_cstr(path);
+        if (!p) {
+            write_err(err_buf, err_cap, @"Lokasi file tidak valid");
+            return 0;
+        }
         NSURL *url = [NSURL fileURLWithPath:p];
 
-        // 1. Cek gambar diam dulu (mendukung JPEG, PNG, HEIC, HEIF, WebP, TIFF, BMP).
+        // 1. Cek gambar diam dulu (mendukung JPEG, PNG, HEIC, HEIF, Portrait/HDR multi-image, WebP, TIFF, BMP).
         CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
         if (src) {
             CFStringRef utiStr = CGImageSourceGetType(src);
             UTType *ut = utiStr ? [UTType typeWithIdentifier:(__bridge NSString *)utiStr] : nil;
             BOOL isImage = ut && [ut conformsToType:UTTypeImage] && ![ut conformsToType:UTTypeMovie] && ![ut conformsToType:UTTypeVideo];
             size_t count = CGImageSourceGetCount(src);
-            if (isImage && count == 1) {
+            if (isImage && count >= 1) {
                 NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
                 uint32_t w = [props[(__bridge id)kCGImagePropertyPixelWidth] unsignedIntValue];
                 uint32_t h = [props[(__bridge id)kCGImagePropertyPixelHeight] unsignedIntValue];
@@ -375,7 +613,12 @@ int cancut_ios_load_image(const char *path, uint32_t max_side, CanCutImageCb cb,
         return 0;
     }
     @autoreleasepool {
-        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        NSString *p = ns_from_cstr(path);
+        if (!p) {
+            write_err(err_buf, err_cap, @"Lokasi gambar tidak valid");
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:p];
         CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
         if (!src) {
             write_err(err_buf, err_cap, @"Gambar tidak bisa dibuka");
@@ -435,7 +678,12 @@ int cancut_ios_make_pcm(const char *path, CanCutBytesCb cb, void *ctx, char *err
         return 0;
     }
     @autoreleasepool {
-        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        NSString *p = ns_from_cstr(path);
+        if (!p) {
+            write_err(err_buf, err_cap, @"Lokasi audio tidak valid");
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:p];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @YES }];
         NSArray<AVAssetTrack *> *atracks = [asset tracksWithMediaType:AVMediaTypeAudio];
         if (atracks.count == 0) {
@@ -533,7 +781,12 @@ int cancut_ios_make_proxy(const char *path, uint32_t target_w, uint32_t target_h
         return 0;
     }
     @autoreleasepool {
-        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        NSString *p = ns_from_cstr(path);
+        if (!p) {
+            write_err(err_buf, err_cap, @"Lokasi video proxy tidak valid");
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:p];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @YES }];
         AVAssetTrack *vtrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         if (!vtrack) {
@@ -545,13 +798,20 @@ int cancut_ios_make_proxy(const char *path, uint32_t target_w, uint32_t target_h
         if (!CMTIME_IS_NUMERIC(dur) || CMTimeGetSeconds(dur) <= 0.0) {
             dur = vtrack.timeRange.duration;
         }
+        CMTime trackEnd = CMTimeRangeGetEnd(vtrack.timeRange);
+        if (CMTIME_IS_NUMERIC(trackEnd) && CMTimeCompare(trackEnd, dur) > 0) {
+            dur = trackEnd;
+        }
         double fps = (isfinite(target_fps) && target_fps >= 1.0 && target_fps <= 60.0) ? target_fps : 30.0;
 
         // AVMutableVideoComposition menerapkan preferredTransform (rotasi kamera iPhone),
-        // memaksa CFR, dan menskalakan ke target_w x target_h secara akselerasi perangkat keras.
+        // memaksa CFR, konversi warna ke BT.709 (HDR -> SDR), dan menskalakan ke target_w x target_h.
         AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
         comp.renderSize = CGSizeMake((CGFloat)target_w, (CGFloat)target_h);
         comp.frameDuration = CMTimeMake(1000, (int32_t)llround(fps * 1000.0));
+        comp.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
+        comp.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2;
+        comp.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2;
 
         AVMutableVideoCompositionInstruction *inst = [AVMutableVideoCompositionInstruction videoCompositionInstruction];
         inst.timeRange = CMTimeRangeMake(kCMTimeZero, dur);
@@ -667,7 +927,13 @@ int cancut_ios_quick_cover(const char *video_path, double at_secs, const char *o
         return 0;
     }
     @autoreleasepool {
-        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:video_path]];
+        NSString *vp = ns_from_cstr(video_path);
+        NSString *op = ns_from_cstr(out_jpg_path);
+        if (!vp || !op) {
+            write_err(err_buf, err_cap, @"Lokasi file sampul tidak valid");
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:vp];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
         AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
         gen.appliesPreferredTrackTransform = YES;
@@ -683,7 +949,7 @@ int cancut_ios_quick_cover(const char *video_path, double at_secs, const char *o
             return 0;
         }
 
-        NSURL *dst = [NSURL fileURLWithPath:[NSString stringWithUTF8String:out_jpg_path]];
+        NSURL *dst = [NSURL fileURLWithPath:op];
         CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)dst, (__bridge CFStringRef)UTTypeJPEG.identifier, 1, NULL);
         if (!dest) {
             CGImageRelease(img);

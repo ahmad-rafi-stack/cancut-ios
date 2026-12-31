@@ -8,9 +8,18 @@
 
 extern void cancut_ios_kabar(const char *jenis, const char *isi);
 extern void cancut_ios_memory_warning(void);
+extern void cancut_ios_set_background(int in_bg);
 
 static CGFloat g_kb_height = 0.0;
 static BOOL g_observers_ready = NO;
+static BOOL g_was_background = NO;
+
+static NSString *ns_from_cstr(const char *s) {
+    if (!s || s[0] == '\0') {
+        return nil;
+    }
+    return [NSString stringWithUTF8String:s];
+}
 
 static void run_main(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
@@ -122,15 +131,9 @@ static void send_edges(CGFloat kbHeight) {
         return;
     }
     if ([text isEqualToString:@"\n"]) {
+        // Input single-line akan melepas fokus di egui lalu menutup keyboard lewat cancut_ios_keyboard(0).
+        // Input multiline (mis. teks judul) tetap terbuka agar Enter membuat baris baru; tombol "Selesai" selalu tersedia.
         cancut_ios_kabar("masuk", "");
-        // Tutup keyboard secara paksa (penting untuk Gboard) setelah event Enter dikirim ke egui.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [self resignFirstResponder];
-            UIWindow *w = cancut_ios_active_window();
-            if (w) {
-                [w endEditing:YES];
-            }
-        });
     } else {
         cancut_ios_kabar("ketik", text.UTF8String);
     }
@@ -163,6 +166,20 @@ static CanCutKeySink *ensure_sink(void) {
     return g_sink;
 }
 
+static void configure_audio_session(void) {
+    NSError *err = nil;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:0 error:&err];
+    if (err) {
+        NSLog(@"[CanCut] AVAudioSession setCategory error: %@", err.localizedDescription);
+        err = nil;
+    }
+    [session setActive:YES error:&err];
+    if (err) {
+        NSLog(@"[CanCut] AVAudioSession setActive error: %@", err.localizedDescription);
+    }
+}
+
 // ---------- Pengamat sistem ----------
 
 @interface CanCutObserver : NSObject
@@ -173,6 +190,65 @@ static CanCutKeySink *ensure_sink(void) {
 - (void)onMemoryWarning:(NSNotification *)note {
     (void)note;
     cancut_ios_memory_warning();
+    cancut_ios_kabar("memori", "");
+}
+
+- (void)onWillResignActive:(NSNotification *)note {
+    (void)note;
+    // Blokir submission Metal baru segera sebelum iOS mensuspend GPU.
+    g_was_background = YES;
+    cancut_ios_set_background(1);
+    cancut_ios_kabar("latar", "1");
+}
+
+- (void)onDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    g_was_background = YES;
+    cancut_ios_set_background(1);
+    cancut_ios_kabar("latar", "1");
+}
+
+- (void)onWillEnterForeground:(NSNotification *)note {
+    (void)note;
+    cancut_ios_set_background(0);
+}
+
+- (void)onDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    cancut_ios_set_background(0);
+    if (g_was_background) {
+        g_was_background = NO;
+        configure_audio_session();
+        cancut_ios_kabar("latar", "0");
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        send_edges(g_kb_height);
+    });
+}
+
+- (void)onAudioInterruption:(NSNotification *)note {
+    NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
+    if (!typeNum) {
+        return;
+    }
+    AVAudioSessionInterruptionType type = (AVAudioSessionInterruptionType)typeNum.unsignedIntegerValue;
+    if (type == AVAudioSessionInterruptionTypeBegan) {
+        cancut_ios_kabar("jeda-audio", "");
+    } else if (type == AVAudioSessionInterruptionTypeEnded) {
+        configure_audio_session();
+        cancut_ios_kabar("audio-pulih", "");
+    }
+}
+
+- (void)onAudioRouteChange:(NSNotification *)note {
+    NSNumber *reasonNum = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+    if (!reasonNum) {
+        return;
+    }
+    AVAudioSessionRouteChangeReason reason = (AVAudioSessionRouteChangeReason)reasonNum.unsignedIntegerValue;
+    if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+        cancut_ios_kabar("jeda-audio", "");
+    }
 }
 
 - (void)onKeyboardChange:(NSNotification *)note {
@@ -205,20 +281,6 @@ static CanCutKeySink *ensure_sink(void) {
 
 static CanCutObserver *g_observer = nil;
 
-static void configure_audio_session(void) {
-    NSError *err = nil;
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:0 error:&err];
-    if (err) {
-        NSLog(@"[CanCut] AVAudioSession setCategory error: %@", err.localizedDescription);
-        err = nil;
-    }
-    [session setActive:YES error:&err];
-    if (err) {
-        NSLog(@"[CanCut] AVAudioSession setActive error: %@", err.localizedDescription);
-    }
-}
-
 void cancut_ios_early_init(void) {
     configure_audio_session();
     if (!g_observers_ready) {
@@ -226,9 +288,14 @@ void cancut_ios_early_init(void) {
         g_observer = [CanCutObserver new];
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserver:g_observer selector:@selector(onMemoryWarning:) name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onWillEnterForeground:) name:UIApplicationWillEnterForegroundNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onAudioInterruption:) name:AVAudioSessionInterruptionNotification object:nil];
+        [nc addObserver:g_observer selector:@selector(onAudioRouteChange:) name:AVAudioSessionRouteChangeNotification object:nil];
         [nc addObserver:g_observer selector:@selector(onKeyboardChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
         [nc addObserver:g_observer selector:@selector(onKeyboardHide:) name:UIKeyboardWillHideNotification object:nil];
-        [nc addObserver:g_observer selector:@selector(onLayoutSignal:) name:UIApplicationDidBecomeActiveNotification object:nil];
         [nc addObserver:g_observer selector:@selector(onLayoutSignal:) name:UIDeviceOrientationDidChangeNotification object:nil];
     }
 }
@@ -258,10 +325,10 @@ size_t cancut_ios_dirs(char *buf, size_t cap) {
 }
 
 void cancut_ios_share(const char *path) {
-    if (!path || path[0] == '\0') {
+    NSString *p = ns_from_cstr(path);
+    if (!p) {
         return;
     }
-    NSString *p = [NSString stringWithUTF8String:path];
     run_main(^{
         UIViewController *vc = cancut_ios_top_vc();
         if (!vc) {
@@ -276,10 +343,10 @@ void cancut_ios_share(const char *path) {
 }
 
 int cancut_ios_browse(const char *url) {
-    if (!url || url[0] == '\0') {
+    NSString *s = ns_from_cstr(url);
+    if (!s) {
         return 0;
     }
-    NSString *s = [NSString stringWithUTF8String:url];
     NSURL *u = [NSURL URLWithString:s];
     if (!u) {
         return 0;
@@ -311,10 +378,10 @@ void cancut_ios_keyboard(int show) {
 }
 
 void cancut_ios_copy(const char *text) {
-    if (!text) {
+    NSString *s = ns_from_cstr(text);
+    if (!s) {
         return;
     }
-    NSString *s = [NSString stringWithUTF8String:text];
     run_main(^{
         [UIPasteboard generalPasteboard].string = s;
     });
@@ -334,6 +401,7 @@ void cancut_ios_busy(int on) {
         if (on) {
             if (g_bg_task == UIBackgroundTaskInvalid) {
                 g_bg_task = [app beginBackgroundTaskWithName:@"CanCutExport" expirationHandler:^{
+                    NSLog(@"[CanCut] Waktu tugas latar belakang habis; ekspor dijeda sampai aplikasi dibuka kembali.");
                     if (g_bg_task != UIBackgroundTaskInvalid) {
                         [app endBackgroundTask:g_bg_task];
                         g_bg_task = UIBackgroundTaskInvalid;
@@ -377,7 +445,7 @@ void cancut_ios_log(const char *text) {
 }
 
 void cancut_ios_alert(const char *text) {
-    NSString *msg = text ? [NSString stringWithUTF8String:text] : @"Terjadi galat.";
+    NSString *msg = ns_from_cstr(text) ?: @"Terjadi galat.";
     run_main(^{
         UIViewController *vc = cancut_ios_top_vc();
         if (!vc) {

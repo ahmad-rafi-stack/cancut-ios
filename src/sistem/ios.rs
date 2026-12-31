@@ -7,7 +7,9 @@ use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 pub const NAMA: &str = "iOS";
 pub const PERANGKAT: &str = "iPhone";
@@ -42,8 +44,8 @@ pub extern "C" fn cancut_ios_kabar(jenis: *const c_char, isi: *const c_char) {
     }
     let j = unsafe { CStr::from_ptr(jenis) }.to_string_lossy().into_owned();
     let s = if isi.is_null() { String::new() } else { unsafe { CStr::from_ptr(isi) }.to_string_lossy().into_owned() };
-    KABAR.lock().unwrap().push((j, s));
-    if let Some(c) = &*LAYAR.lock().unwrap() {
+    KABAR.lock().unwrap_or_else(|e| e.into_inner()).push((j, s));
+    if let Some(c) = &*LAYAR.lock().unwrap_or_else(|e| e.into_inner()) {
         c.request_repaint();
     }
 }
@@ -52,9 +54,45 @@ pub extern "C" fn cancut_ios_kabar(jenis: *const c_char, isi: *const c_char) {
 #[unsafe(no_mangle)]
 pub extern "C" fn cancut_ios_memory_warning() {
     log("peringatan memori iOS: membersihkan cache frame");
-    if let Some(f) = &*ON_MEM_WARN.lock().unwrap() {
+    if let Some(f) = &*ON_MEM_WARN.lock().unwrap_or_else(|e| e.into_inner()) {
         f();
     }
+}
+
+fn bg_state() -> &'static (Mutex<bool>, Condvar) {
+    static BG: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+    BG.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+/// Dipanggil sinkron dari `UIApplicationWillResignActive` / `DidEnterBackground` / `WillEnterForeground`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cancut_ios_set_background(in_bg: c_int) {
+    let (m, cv) = bg_state();
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    let now = in_bg != 0;
+    if *g != now {
+        *g = now;
+        cv.notify_all();
+    }
+}
+
+/// Tahan thread ekspor Metal saat aplikasi berada di latar belakang agar tidak kena kill GPU iOS.
+pub fn wait_foreground(cancel: &AtomicBool) -> Result<()> {
+    let (m, cv) = bg_state();
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    if !*g {
+        return Ok(());
+    }
+    log("ekspor dijeda sementara karena aplikasi pindah ke latar belakang");
+    while *g {
+        if cancel.load(Relaxed) {
+            bail!("Ekspor dibatalkan");
+        }
+        let (next, _) = cv.wait_timeout(g, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
+        g = next;
+    }
+    log("ekspor dilanjutkan kembali di latar depan");
+    Ok(())
 }
 
 pub fn on_memory_warning(f: impl Fn() + Send + Sync + 'static) {
@@ -226,13 +264,19 @@ pub fn browse(url: &str) -> Result<()> {
     }
 }
 pub fn news() -> Vec<News> {
-    let mut k = KABAR.lock().unwrap();
+    let mut k = KABAR.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = vec![];
     k.retain(|(j, s)| {
         out.push(match j.as_str() {
             "terpilih" => News::Picked(s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()),
+            "impor-mulai" => News::PickBusy(s.parse().unwrap_or(1).max(1)),
+            "impor-selesai" => News::PickBusy(0),
             "mikrofon" => News::Microphone(s == "1"),
             "gagal" => News::Failed(s.clone()),
+            "latar" => News::Background(s == "1"),
+            "jeda-audio" => News::AudioPause,
+            "audio-pulih" => News::AudioResume,
+            "memori" => News::MemoryWarning,
             _ => return true,
         });
         false

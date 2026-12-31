@@ -190,10 +190,12 @@ impl App {
                     }
                 }
                 if let Some(e) = &o.error {
-                    ui.label(RichText::new(format!("{} {e}", ic::WARNING)).color(c.danger));
+                    ui.add(egui::Label::new(RichText::new(format!("{} {e}", ic::WARNING)).color(c.danger)).wrap());
                 }
                 let main = o.done.iter().find(|f| f.video).or(o.done.first()).cloned();
-                if let Some(f) = main.as_ref().filter(|f| f.video) {
+                if !cfg!(target_os = "ios")
+                    && let Some(f) = main.as_ref().filter(|f| f.video)
+                {
                     ui.separator();
                     ui.label(bold("Bagikan ke"));
                     ui.horizontal_wrapped(|ui| {
@@ -203,17 +205,23 @@ impl App {
                             }
                         }
                     });
-                    ui.label(RichText::new(if crate::sistem::PONSEL { "Aplikasinya terbuka dengan video ini." } else { "Halaman unggah terbuka di browser dan lokasi video disalin. Tempel di jendela pilih file." }).color(c.dim).small());
+                    ui.add(egui::Label::new(RichText::new(if crate::sistem::PONSEL { "Aplikasinya terbuka dengan video ini." } else { "Halaman unggah terbuka di browser dan lokasi video disalin. Tempel di jendela pilih file." }).color(c.dim).small()).wrap());
                 }
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if let Some(f) = &main {
-                        if ui.add(egui::Button::new(bold(if crate::sistem::PONSEL { "Buka" } else { "Buka folder" }).color(c.on_accent)).fill(c.accent)).clicked() {
-                            crate::sistem::reveal(&f.path);
-                        }
-                        #[cfg(any(target_os = "android", target_os = "ios"))]
-                        if ui.button("Aplikasi lain").clicked() {
-                            crate::sistem::share(&f.path, "");
+                        if cfg!(target_os = "ios") {
+                            if ui.add(egui::Button::new(bold("Bagikan").color(c.on_accent)).fill(c.accent)).clicked() {
+                                crate::sistem::share(&f.path, "");
+                            }
+                        } else {
+                            if ui.add(egui::Button::new(bold(if crate::sistem::PONSEL { "Buka" } else { "Buka folder" }).color(c.on_accent)).fill(c.accent)).clicked() {
+                                crate::sistem::reveal(&f.path);
+                            }
+                            #[cfg(target_os = "android")]
+                            if ui.button("Aplikasi lain").clicked() {
+                                crate::sistem::share(&f.path, "");
+                            }
                         }
                     }
                     if o.error.is_some() && ui.button("Atur lagi").clicked() {
@@ -235,7 +243,7 @@ impl App {
                 super::theme::reveal(ui);
                 ui.checkbox(&mut x.video, bold("Ekspor video"));
                 if x.video {
-                    egui::Grid::new("atur-ekspor").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                    egui::Grid::new("atur-ekspor").num_columns(2).spacing(if self.small { [10.0, 8.0] } else { [16.0, 10.0] }).show(ui, |ui| {
                         ui.label("Resolusi");
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -253,7 +261,7 @@ impl App {
                         } else {
                             ""
                         };
-                        ui.label(RichText::new(format!("{w} x {h} piksel{note}")).color(c.dim).small());
+                        ui.add(egui::Label::new(RichText::new(format!("{w} x {h} piksel{note}")).color(c.dim).small()).wrap());
                         ui.end_row();
                         ui.label("FPS");
                         ui.horizontal(|ui| {
@@ -366,11 +374,11 @@ impl App {
                 let need = estimate_bytes(&x.settings(), secs(self.p.duration()));
                 let free = free_bytes(&x.path);
                 low = free.is_some_and(|f| f < need * if crate::sistem::PONSEL { 215 } else { 115 } / 100 + 50_000_000);
-                ui.label(RichText::new(format!("Perkiraan ukuran {} · ruang kosong {} · tanpa watermark", human(need), free.map_or("tidak diketahui".into(), human))).color(if low { c.danger } else { c.dim }).small());
+                ui.add(egui::Label::new(RichText::new(format!("Perkiraan ukuran {} · ruang kosong {} · tanpa watermark", human(need), free.map_or("tidak diketahui".into(), human))).color(if low { c.danger } else { c.dim }).small()).wrap());
             }
             let any = x.video || x.sound.is_some() || x.captions.is_some();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(any && !low, egui::Button::new(bold("Mulai ekspor").color(c.on_accent)).fill(c.accent).min_size(vec2(130.0, 32.0))).clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(any && !low, egui::Button::new(bold("Mulai ekspor").color(c.on_accent)).fill(c.accent).min_size(vec2(124.0, 32.0))).clicked() {
                     let (p, lib, s) = (self.p.clone(), self.lib.clone(), x.video.then(|| x.settings()));
                     let sound = x.sound.map(|f| (beside(&x.path, f.ext()), f, x.sound_kbps));
                     let captions = x.captions.map(|e| beside(&x.path, e));
@@ -383,11 +391,17 @@ impl App {
                         let mut done = vec![];
                         let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| produce(&p, &lib, s.as_ref(), sound, captions, &pr, &mut done, gpu))).unwrap_or_else(|_| Err(anyhow::anyhow!("Terjadi galat di dalam program")));
                         crate::sistem::busy(false);
-                        *res.lock().unwrap() = Some(Outcome { done, error: v.err().map(|e| format!("{e:#}")) });
+                        let error = v.err().map(|e| {
+                            let msg = format!("{e:#}");
+                            #[cfg(target_os = "ios")]
+                            crate::sistem::log(&format!("ekspor gagal: {msg}"));
+                            msg
+                        });
+                        *res.lock().unwrap() = Some(Outcome { done, error });
                         lib.ping();
                     });
                 }
-                if ui.add(egui::Button::new("Batal").min_size(vec2(70.0, 32.0))).clicked() {
+                if ui.add(egui::Button::new("Batal").min_size(vec2(68.0, 32.0))).clicked() {
                     close = true;
                 }
                 still = ui.button(format!("{} Gambar", ic::IMAGE)).on_hover_text("Simpan gambar di garis putar, format PNG").clicked();
@@ -484,7 +498,7 @@ impl App {
             } else {
                 size
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("File pratinjau sementara: {}", human(size)));
                 let idle = !self.in_project;
                 if ui.add_enabled(idle, egui::Button::new("Kosongkan")).on_disabled_hover_text("Tutup proyek dulu").on_hover_text("Dibuat ulang otomatis saat proyek dibuka").clicked() {
@@ -521,14 +535,20 @@ impl App {
             });
             ui.separator();
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("CanCut {}", env!("CARGO_PKG_VERSION"))).color(c.dim));
                 if ui.button("Lisensi komponen").clicked() {
                     self.show_licenses = true;
                 }
                 let log = crate::catatan::berkas(&self.data);
-                if !crate::sistem::PONSEL && log.exists() && ui.button("Lihat log crash").on_hover_text("Hanya ada di komputer ini, tidak pernah dikirim").clicked() {
-                    crate::sistem::reveal(&log.to_string_lossy());
+                if log.exists() {
+                    if cfg!(target_os = "ios") {
+                        if ui.button("Bagikan log crash").clicked() {
+                            crate::sistem::share(&log.to_string_lossy(), "");
+                        }
+                    } else if !crate::sistem::PONSEL && ui.button("Lihat log crash").on_hover_text("Hanya ada di komputer ini, tidak pernah dikirim").clicked() {
+                        crate::sistem::reveal(&log.to_string_lossy());
+                    }
                 }
             });
             });

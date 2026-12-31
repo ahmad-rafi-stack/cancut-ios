@@ -74,6 +74,11 @@ impl Preview {
     pub fn gpu(&self) -> (wgpu::Device, wgpu::Queue) {
         (self.rs.device.clone(), self.rs.queue.clone())
     }
+    /// Kosongkan cache tekstur GPU sementara saat peringatan memori iOS.
+    pub fn trim(&mut self) {
+        self.comp.trim();
+        self.last = None;
+    }
     pub(crate) fn ready(&self) -> bool {
         self.comp.ready() && super::pohon::trees().is_some()
     }
@@ -302,6 +307,14 @@ impl App {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Pratinjau butuh GPU", egui::FontId::proportional(14.0), c.dim);
             return;
         };
+        // Di iOS (RAM 3 GB), saat ekspor berjalan dan dialog disembunyikan, tahan render pratinjau agar Metal & RAM fokus ke ekspor.
+        if cfg!(target_os = "ios") && self.export.running() {
+            let paint = ui.painter().with_clip_rect(ui.max_rect());
+            paint.rect_filled(rect, 0, c.stage);
+            paint.rect_stroke(rect, 0, Stroke::new(1.0, c.line), StrokeKind::Outside);
+            paint.text(rect.center(), egui::Align2::CENTER_CENTER, "Ekspor sedang berjalan…", egui::FontId::proportional(14.0), c.dim);
+            return;
+        }
         // Selama tidak ada yang berubah, gambar yang sama dipakai lagi sebentar: panel kartu meminta layar digambar terus.
         let now = ui.input(|i| i.time);
         let same = pv.last.as_ref().filter(|l| !playing && Arc::ptr_eq(&l.0, &p) && (l.1, l.2, l.3) == (at, w, h) && (0.0..0.5).contains(&(now - l.4))).map(|l| l.4);

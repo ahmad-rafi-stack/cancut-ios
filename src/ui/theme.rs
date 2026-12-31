@@ -151,12 +151,16 @@ pub fn setup(ctx: &egui::Context) {
 
 /// Dialog di tengah layar dengan jarak tepi yang lega.
 pub fn modal(ctx: &egui::Context, id: &str) -> egui::Modal {
-    egui::Modal::new(egui::Id::unique(id)).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20).corner_radius(12))
+    let margin = if crate::sistem::PONSEL { 14 } else { 20 };
+    egui::Modal::new(egui::Id::unique(id)).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(margin).corner_radius(12))
 }
 
-/// Lebar dialog, tidak pernah melebihi layar HP.
+/// Lebar dialog (min & max), tidak pernah meluber keluar layar HP (414 pt) bahkan pada frame pertama.
 pub fn fit(ui: &mut egui::Ui, w: f32) {
-    ui.set_width(w.min(ui.ctx().content_rect().width() - 56.0));
+    let pad = if crate::sistem::PONSEL { 44.0 } else { 56.0 };
+    let target = w.min((ui.ctx().content_rect().width() - pad).max(240.0));
+    ui.set_width(target);
+    ui.set_max_width(target);
 }
 
 /// Tombol utama selebar panel.

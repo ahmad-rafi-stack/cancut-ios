@@ -12,7 +12,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+static NSString *ns_from_cstr(const char *s) {
+    if (!s || s[0] == '\0') {
+        return nil;
+    }
+    return [NSString stringWithUTF8String:s];
+}
 
 static void write_err(char *buf, size_t cap, NSString *msg) {
     if (!buf || cap == 0) {
@@ -47,7 +53,12 @@ void *cancut_ios_decoder_open(const char *path, double start_secs, uint32_t targ
         return NULL;
     }
     @autoreleasepool {
-        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        NSString *p = ns_from_cstr(path);
+        if (!p) {
+            write_err(err_buf, err_cap, @"Lokasi video ekspor tidak valid");
+            return NULL;
+        }
+        NSURL *url = [NSURL fileURLWithPath:p];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @YES }];
         AVAssetTrack *vtrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         if (!vtrack) {
@@ -127,7 +138,11 @@ void *cancut_ios_decoder_open(const char *path, double start_secs, uint32_t targ
 }
 
 /// Hasil: 1 = frame terbaca, 0 = selesai (EOF), -1 = galat.
-int cancut_ios_decoder_next(void *handle, uint8_t *dst_nv12, size_t dst_len, char *err_buf, size_t err_cap) {
+/// `out_pts_secs` diisi timestamp presentasi frame (detik), atau -1.0 bila tidak numerik.
+int cancut_ios_decoder_next(void *handle, uint8_t *dst_nv12, size_t dst_len, double *out_pts_secs, char *err_buf, size_t err_cap) {
+    if (out_pts_secs) {
+        *out_pts_secs = -1.0;
+    }
     if (!handle || !dst_nv12) {
         write_err(err_buf, err_cap, @"Handle dekoder tidak valid");
         return -1;
@@ -157,6 +172,13 @@ int cancut_ios_decoder_next(void *handle, uint8_t *dst_nv12, size_t dst_len, cha
                 return -1;
             }
             return 0;
+        }
+
+        if (out_pts_secs) {
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+            if (CMTIME_IS_NUMERIC(pts)) {
+                *out_pts_secs = CMTimeGetSeconds(pts);
+            }
         }
 
         CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
@@ -254,7 +276,11 @@ void *cancut_ios_writer_open(const char *out_path, int is_mov, uint32_t w, uint3
         return NULL;
     }
     @autoreleasepool {
-        NSString *p = [NSString stringWithUTF8String:out_path];
+        NSString *p = ns_from_cstr(out_path);
+        if (!p) {
+            write_err(err_buf, err_cap, @"Lokasi keluaran ekspor tidak valid");
+            return NULL;
+        }
         NSURL *url = [NSURL fileURLWithPath:p];
         [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
 
@@ -554,7 +580,12 @@ int cancut_ios_save_to_photos(const char *path, int is_video, char *err_buf, siz
         return 0;
     }
     @autoreleasepool {
-        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        NSString *p = ns_from_cstr(path);
+        if (!p) {
+            write_err(err_buf, err_cap, @"Lokasi file Photos tidak valid");
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:p];
 
         __block PHAuthorizationStatus authStatus = PHAuthorizationStatusNotDetermined;
         dispatch_semaphore_t authSem = dispatch_semaphore_create(0);

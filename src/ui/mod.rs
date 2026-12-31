@@ -127,8 +127,8 @@ pub(crate) enum Want {
     /// Langsung ditaruh di timeline (HP); benar = sebagai overlay.
     Place(bool),
 }
-const PHOTO: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "avif"];
-const MEDIA: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "wmv", "flv", "3gp", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "avif"];
+const PHOTO: &[&str] = &["png", "jpg", "jpeg", "heic", "heif", "webp", "bmp", "gif", "tif", "tiff", "avif"];
+const MEDIA: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "wmv", "flv", "3gp", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "png", "jpg", "jpeg", "heic", "heif", "webp", "bmp", "gif", "tif", "tiff", "avif"];
 
 const CONVERT: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "wmv", "flv", "3gp", "gif", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma"];
 
@@ -162,8 +162,10 @@ pub(crate) enum Msg {
     Hits(Result<(Vec<crate::pustaka::Hit>, u64), String>),
     Rights(Result<Vec<(String, crate::pustaka::Rights, String)>, String>),
     Lyrics(u64, Result<Vec<(Ticks, Ticks, String)>, String>),
-    /// Media dari tombol + dan Overlay di HP.
-    Placed(u64, bool, Result<Vec<Media>, String>),
+    /// Media dari tombol + dan Overlay di HP (berhasil, daftar galat parsial).
+    Placed(u64, bool, Result<(Vec<Media>, Vec<String>), String>),
+    /// Proyek baru dari beranda (Video baru / Edit foto / kartu alat) setelah media diperiksa.
+    Started(Start, Result<(Vec<Media>, Vec<String>), String>),
 }
 
 pub(crate) struct Toast {
@@ -211,10 +213,12 @@ pub struct App {
     pub(crate) families: Vec<String>,
     confirm_delete: Option<Entry>,
     importing: usize,
+    /// Jumlah file yang sedang disalin/diunduh dari galeri sistem (iOS PHPicker).
+    pub(crate) picking_count: usize,
+    /// Benar bila proyek aktif sudah pernah disimpan ke disk (proyek baru kosong ditunda agar tidak jadi sampah 0 klip).
+    pub(crate) persisted: bool,
     /// Bertambah tiap kali sebuah proyek dibuka.
     opened: u64,
-    /// Proyek dari kartu beranda yang medianya masih dibaca.
-    starting: Option<(Start, Vec<PathBuf>)>,
     /// Subtitle menunggu transkrip klip-klip ini.
     pub(crate) want_subtitle: Option<Vec<u64>>,
     /// Klip yang menunggu analisis adegan.
@@ -299,8 +303,9 @@ impl App {
             families,
             confirm_delete: None,
             importing: 0,
+            picking_count: 0,
+            persisted: false,
             opened: 0,
-            starting: None,
             want_subtitle: None,
             want_scenes: None,
             speech: Default::default(),
@@ -366,7 +371,10 @@ impl App {
         self.toast = Some(Toast { text: t.into(), error: false, until: Instant::now() + Duration::from_secs(4) });
     }
     pub(crate) fn fail(&mut self, t: impl Into<String>) {
-        self.toast = Some(Toast { text: t.into(), error: true, until: Instant::now() + Duration::from_secs(8) });
+        let text = t.into();
+        #[cfg(target_os = "ios")]
+        sistem::log(&format!("galat: {text}"));
+        self.toast = Some(Toast { text, error: true, until: Instant::now() + Duration::from_secs(8) });
     }
     pub fn run(&mut self, c: Command) -> Option<Value> {
         self.run_merged(c, None)
@@ -429,10 +437,24 @@ impl App {
             }
         }
     }
-    /// Periksa file di latar, lalu taruh di timeline.
+    /// Periksa file di latar secara parsial (1 file gagal tidak menggagalkan file lain), lalu taruh di timeline.
     pub fn place_files(&mut self, v: Vec<PathBuf>, over: bool) {
         let at = self.opened;
-        self.background("Menambahkan klip".into(), move |_, _| v.iter().map(|p| crate::media::probe(p)).collect::<anyhow::Result<Vec<Media>>>(), move |r| Msg::Placed(at, over, r));
+        self.background(
+            "Menambahkan klip".into(),
+            move |_, _| {
+                let mut ok = vec![];
+                let mut errs = vec![];
+                for p in &v {
+                    match crate::media::probe(p) {
+                        Ok(m) => ok.push(m),
+                        Err(e) => errs.push(format!("{e:#}")),
+                    }
+                }
+                Ok((ok, errs))
+            },
+            move |r| Msg::Placed(at, over, r),
+        );
     }
     /// Taruh media baru di ujung track utama, atau di atasnya sebagai overlay pada garis putar.
     fn place_media(&mut self, v: Vec<Media>, over: bool) {
@@ -683,13 +705,15 @@ impl App {
         let mut p = Project::new(&store::new_id(), &format!("Proyek {n}"));
         // Seperti aslinya: kanvas mengikuti klip pertama sampai rasionya dipilih.
         p.follow = true;
-        self.open(p);
+        self.open_with(p, false);
     }
     pub(crate) fn open(&mut self, p: Project) {
+        self.open_with(p, true);
+    }
+    fn open_with(&mut self, p: Project, save_now: bool) {
         self.player.pause();
         self.opened += 1;
         self.importing = 0;
-        self.starting = None;
         for m in &p.media {
             self.lib.asset(m);
         }
@@ -698,7 +722,10 @@ impl App {
         }
         *self.editor.lock().unwrap() = Editor::new(p);
         self.p = self.editor.lock().unwrap().snapshot();
-        self.store.save(self.p.clone());
+        self.persisted = save_now || !self.p.media.is_empty() || self.p.clips().next().is_some();
+        if self.persisted {
+            self.store.save(self.p.clone());
+        }
         self.seen_revision = 0;
         self.mix_state = (u64::MAX, 0);
         self.selection.clear();
@@ -716,20 +743,31 @@ impl App {
             self.fail(format!("{lost} file media tidak ditemukan. Klik kanan media untuk menghubungkan ulang."));
         }
     }
+    pub(crate) fn should_keep_project(&self) -> bool {
+        self.persisted || !self.p.media.is_empty() || self.p.clips().next().is_some()
+    }
     fn close_project(&mut self) {
         self.player.pause();
         // Pesan tentang proyek ini tidak ikut ke beranda; galat tetap ditampilkan.
         self.toast.take_if(|t| !t.error);
         self.recorder = None;
         self.hush();
-        self.store.save(self.p.clone());
-        self.store.flush();
+        let keep = self.should_keep_project();
+        if keep {
+            self.store.save(self.p.clone());
+            self.store.flush();
+        } else {
+            let _ = std::fs::remove_file(store::project_path(&self.data, &self.p.id));
+        }
         self.store.end_session();
         self.in_project = false;
+        self.persisted = false;
         self.entries = self.store.list();
         self.search.clear();
-        self.draw_cover(self.p.clone(), true);
-        self.auto_upload();
+        if keep {
+            self.draw_cover(self.p.clone(), true);
+            self.auto_upload();
+        }
     }
 
     // ---------- Tiap frame ----------
@@ -750,8 +788,8 @@ impl App {
                         }
                         Err(e) => self.fail(e),
                     }
-                    self.begun();
                 }
+                Msg::Started(s, r) => self.started(s, r),
                 Msg::Relink(id, r) => match r {
                     Ok(m) => {
                         self.lib.asset(&m);
@@ -766,7 +804,19 @@ impl App {
                 Msg::Lyrics(clip, r) => self.sung(clip, r),
                 Msg::Placed(at, ..) if at != self.opened => {}
                 Msg::Placed(_, over, r) => match r {
-                    Ok(v) => self.place_media(v, over),
+                    Ok((ok, errs)) => {
+                        if !errs.is_empty() {
+                            let msg = if ok.is_empty() {
+                                format!("{} file tidak bisa dibuka: {}", errs.len(), errs[0])
+                            } else {
+                                format!("{} file dilewati: {}", errs.len(), errs[0])
+                            };
+                            self.fail(msg);
+                        }
+                        if !ok.is_empty() {
+                            self.place_media(ok, over);
+                        }
+                    }
                     Err(e) => self.fail(e),
                 },
                 Msg::Models(r) => match r {
@@ -818,7 +868,10 @@ impl App {
         self.p = snap;
         if self.in_project && rev != self.seen_revision {
             self.seen_revision = rev;
-            self.store.save(self.p.clone());
+            if self.should_keep_project() {
+                self.persisted = true;
+                self.store.save(self.p.clone());
+            }
             self.selection.retain(|c| self.p.clip(*c).is_some());
             self.prepare();
             self.playhead = self.playhead.min(self.p.duration());
@@ -1160,6 +1213,19 @@ impl App {
         self.update_dialog(ctx);
         self.account_dialog(ctx);
         self.home_prompts(ctx);
+        if self.picking_count > 0 {
+            let c = pal(ctx);
+            egui::Area::new(egui::Id::unique("impor-galeri")).anchor(Align2::CENTER_TOP, vec2(0.0, 60.0)).order(egui::Order::Tooltip).show(ctx, |ui| {
+                egui::Frame::new().fill(c.raised).stroke(egui::Stroke::new(1.0, c.accent)).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 9)).show(ui, |ui| {
+                    ui.set_max_width(340f32.min(ctx.content_rect().width() - 48.0));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(ic::HOURGLASS).color(c.accent));
+                        ui.add(egui::Label::new(format!("Menyiapkan {} file dari galeri…", self.picking_count)).wrap());
+                    });
+                });
+            });
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         if let Some(t) = &self.toast {
             if t.until < Instant::now() {
                 self.toast = None;
@@ -1238,7 +1304,7 @@ impl eframe::App for App {
         self.awan.stop();
         self.player.pause();
         self.agent.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        if self.in_project {
+        if self.in_project && self.should_keep_project() {
             self.store.save(self.p.clone());
         }
         self.store.flush();

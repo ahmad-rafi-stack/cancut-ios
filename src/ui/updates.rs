@@ -108,6 +108,10 @@ impl App {
     pub(crate) fn update_settings(&mut self, ui: &mut egui::Ui) {
         let c = pal(ui.ctx());
         ui.label(bold("Pembaruan"));
+        if cfg!(target_os = "ios") {
+            ui.add(egui::Label::new(RichText::new("Pembaruan CanCut iOS dipasang lewat TrollStore.").color(c.dim)).wrap());
+            return;
+        }
         let busy = matches!(self.updates.stage, Stage::Checking | Stage::Downloading(_));
         ui.horizontal_wrapped(|ui| {
             ui.label("Alamat");

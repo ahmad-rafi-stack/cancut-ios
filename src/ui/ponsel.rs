@@ -567,14 +567,37 @@ impl App {
         }
     }
 
-    /// Kabar dari sistem: file terpilih, izin mikrofon.
+    /// Kabar dari sistem: file terpilih, progres picker, izin mikrofon, siklus latar belakang, audio, & memori.
     pub(crate) fn system_news(&mut self) {
         for n in sistem::news() {
             match n {
-                sistem::News::Picked(v) => self.picked(v),
+                sistem::News::Picked(v) => {
+                    self.picking_count = 0;
+                    self.picked(v);
+                }
+                sistem::News::PickBusy(count) => self.picking_count = count,
                 sistem::News::Microphone(true) => self.toggle_record(),
                 sistem::News::Microphone(false) => self.fail(sistem::IZIN_MIK),
                 sistem::News::Failed(e) => self.fail(e),
+                sistem::News::Background(true) => {
+                    self.player.pause();
+                    if self.in_project && self.should_keep_project() {
+                        self.store.save(self.p.clone());
+                        self.store.flush();
+                    }
+                }
+                sistem::News::Background(false) => {
+                    #[cfg(target_os = "ios")]
+                    self.player.reopen();
+                }
+                sistem::News::AudioPause => self.player.pause(),
+                sistem::News::AudioResume => self.player.reopen(),
+                sistem::News::MemoryWarning => {
+                    self.covers.clear();
+                    if let Some(pv) = &mut self.preview {
+                        pv.trim();
+                    }
+                }
             }
         }
     }

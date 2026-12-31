@@ -394,6 +394,7 @@ impl Account {
         Ok(t)
     }
     /// Drive menolak izin sementara ini; minta yang baru pada panggilan berikutnya.
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn stale(&self, token: &str) {
         let mut s = self.state.lock().unwrap();
         if s.access.as_ref().is_some_and(|a| a.0 == token) {

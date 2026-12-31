@@ -398,6 +398,7 @@ struct Clock {
 pub struct Player {
     s: Arc<Shared>,
     _stream: Option<cpal::Stream>,
+    sound: bool,
     pub has_device: bool,
 }
 
@@ -435,7 +436,20 @@ impl Player {
                 *f += buf.len() as i64;
             }
         });
-        Player { s, _stream: stream, has_device }
+        Player { s, _stream: stream, sound, has_device }
+    }
+    /// Buka ulang stream CoreAudio/cpal setelah interupsi OS (telepon, Siri, pindah aplikasi).
+    pub fn reopen(&mut self) {
+        if !self.sound {
+            return;
+        }
+        let was_playing = self.playing();
+        if was_playing {
+            self.pause();
+        }
+        self._stream = None;
+        self._stream = open(self.s.clone()).ok();
+        self.has_device = self._stream.is_some();
     }
     pub fn set_mix(&self, m: Arc<Mix>) {
         *self.s.mix.write().unwrap() = Some(m);

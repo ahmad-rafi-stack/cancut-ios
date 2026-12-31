@@ -14,6 +14,7 @@ use std::path::PathBuf;
 /// Cara sebuah proyek dimulai dari beranda.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Start {
+    Video,
     Photo,
     Agent,
     Tool(usize),
@@ -203,39 +204,73 @@ impl App {
             s => self.ask(Want::Start(s)),
         }
     }
-    /// Lanjutan sesudah file dipilih: proyek baru, lalu medianya diimpor.
+    /// Lanjutan sesudah file dipilih: periksa media di latar dulu; proyek baru hanya dibuat bila minimal 1 media valid.
     pub fn begin_with(&mut self, s: Start, files: Vec<PathBuf>) {
         if files.is_empty() {
             return;
         }
-        self.new_project();
-        self.starting = Some((s, files.clone()));
-        self.import(files);
+        self.background(
+            "Menyiapkan media".into(),
+            move |_, _| {
+                let mut ok = vec![];
+                let mut errs = vec![];
+                for p in &files {
+                    match crate::media::probe(p) {
+                        Ok(m) => ok.push(m),
+                        Err(e) => errs.push(format!("{e:#}")),
+                    }
+                }
+                Ok((ok, errs))
+            },
+            move |r| super::Msg::Started(s, r),
+        );
     }
-    /// Semua media sudah dibaca: susun di timeline dan buka alatnya.
-    pub(crate) fn begun(&mut self) {
-        if self.importing > 0 {
+    /// Hasil pemeriksaan media awal dari beranda: buat proyek baru hanya bila ada media yang valid.
+    pub(crate) fn started(&mut self, s: Start, r: Result<(Vec<crate::model::Media>, Vec<String>), String>) {
+        let (ok, errs) = match r {
+            Ok(v) => v,
+            Err(e) => return self.fail(e),
+        };
+        if !errs.is_empty() {
+            let msg = if ok.is_empty() {
+                format!("{} file tidak bisa dibuka: {}", errs.len(), errs[0])
+            } else {
+                format!("{} file dilewati: {}", errs.len(), errs[0])
+            };
+            self.fail(msg);
+        }
+        if ok.is_empty() {
             return;
         }
-        let Some((s, files)) = self.starting.take() else { return };
-        let order = |p: &str| files.iter().position(|f| f.to_string_lossy() == p).unwrap_or(usize::MAX);
-        let mut m: Vec<_> = self.p.media.iter().map(|m| (order(&m.path), m.id, m.kind)).collect();
-        m.sort_by_key(|m| m.0);
-        if m.is_empty() {
+        self.new_project();
+        let key = Some("awal-media".to_string());
+        let mut ids = vec![];
+        for m in ok {
+            self.lib.asset(&m);
+            if let Some(id) = self.run_merged(Command::AddMedia { media: m }, key.clone()).and_then(|v| v["media"].as_u64()) {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
             return;
         }
-        let commands = m.iter().map(|m| Command::AddClip { media: m.1, track: None, start: None, src_in: None, src_out: None }).collect();
+        let commands = ids.into_iter().map(|id| Command::AddClip { media: id, track: None, start: None, src_in: None, src_out: None }).collect();
         self.run(Command::Batch { label: "Susun media".into(), commands, atomic: true });
+        self.seal();
         let first = self.p.clips().find(|c| c.media_id().and_then(|m| self.p.media(m)).is_some_and(|m| m.kind != MediaKind::Audio)).map(|c| c.id);
         self.selection = first.into_iter().collect();
         self.tl.fit = true;
+        self.sheet = None;
         match s {
+            Start::Video => {}
             Start::Agent => self.open_place(Place::Tab(Tab::Agent, 0)),
             Start::Photo => {
                 // Kanvas mengikuti bentuk fotonya.
                 self.set_ratio(None);
                 self.open_place(Place::Tab(Tab::Filter, 0));
-                self.say("Hasilnya disimpan sebagai gambar lewat Ekspor > Simpan sebagai gambar.");
+                if errs.is_empty() {
+                    self.say("Hasilnya disimpan sebagai gambar lewat Ekspor > Simpan sebagai gambar.");
+                }
             }
             Start::Tool(i) => self.open_place(TOOLS[i].place),
         }
@@ -553,7 +588,11 @@ impl App {
                     p.text(r.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, name, heavy(17.0), Color32::from_rgb(8, 12, 20));
                     ring(ui, &resp, r, 16.0);
                     if resp.clicked() {
-                        if name == "Video baru" { self.new_project() } else { self.start(Start::Photo) }
+                        if name == "Video baru" {
+                            if crate::sistem::PONSEL { self.start(Start::Video) } else { self.new_project() }
+                        } else {
+                            self.start(Start::Photo)
+                        }
                     }
                 }
                 ui.add_space(14.0);

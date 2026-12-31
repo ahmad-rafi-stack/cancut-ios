@@ -119,6 +119,7 @@ pub fn tail(msg: &str) -> String {
     if v.is_empty() { "FFmpeg berhenti tanpa pesan".into() } else { v[v.len().saturating_sub(3)..].join(" | ") }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn ratio(s: &str) -> f64 {
     let mut i = s.split('/').map(|x| x.parse::<f64>().unwrap_or(0.0));
     let (a, b) = (i.next().unwrap_or(0.0), i.next().unwrap_or(1.0));
@@ -126,6 +127,7 @@ fn ratio(s: &str) -> f64 {
 }
 
 /// Pesan FFmpeg untuk MP4/MOV yang indeksnya belum ada.
+#[cfg(not(target_os = "ios"))]
 const CUT: &str = "moov atom not found";
 
 pub fn probe(path: &Path) -> Result<Media> {
@@ -546,10 +548,17 @@ pub struct Library {
     pub generation: AtomicU64,
 }
 
-/// Sisi panjang salinan pratinjau: 960 (mode proxy, 540 di iOS RAM 3 GB) atau 1920 (mode proxy dimatikan).
+/// Sisi panjang salinan pratinjau: 960 (mode proxy, 540 di iOS RAM 3 GB) atau 1920 (1080 di iOS).
 static PROXY: AtomicU32 = AtomicU32::new(if cfg!(target_os = "ios") { 540 } else { 960 });
 pub fn set_proxy(light: bool) {
-    PROXY.store(if light { if cfg!(target_os = "ios") { 540 } else { 960 } } else { 1920 }, Relaxed);
+    let v = if light {
+        if cfg!(target_os = "ios") { 540 } else { 960 }
+    } else if cfg!(target_os = "ios") {
+        1080
+    } else {
+        1920
+    };
+    PROXY.store(v, Relaxed);
 }
 fn proxy_ext() -> String {
     match PROXY.load(Relaxed) {
@@ -570,13 +579,13 @@ impl Library {
             dir,
             assets: Default::default(),
             jobs: Default::default(),
-            gate: Gate { n: Mutex::new(2), cv: Condvar::new() },
+            gate: Gate { n: Mutex::new(if cfg!(target_os = "ios") { 1 } else { 2 }), cv: Condvar::new() },
             frames: Mutex::new(FrameCache { map: HashMap::new(), bytes: 0, clock: 0, queue: vec![], busy: Default::default() }),
             wake: Condvar::new(),
             notify: RwLock::new(None),
             generation: AtomicU64::new(1),
         });
-        for _ in 0..4 {
+        for _ in 0..if cfg!(target_os = "ios") { 2 } else { 4 } {
             let w = Arc::downgrade(&l);
             std::thread::spawn(move || {
                 while let Some(l) = w.upgrade() {
@@ -711,10 +720,20 @@ impl Library {
     fn prepare(self: &Arc<Self>, a: &Arc<Asset>) {
         let m = &a.media;
         if m.kind == MediaKind::Image {
-            self.job(a, "image", format!("Membuka {}", m.name), |_, a, _| {
-                let f = load_image(Path::new(&a.media.path), 4096)?;
-                *a.image.write().unwrap() = Some(Arc::new(f));
-                Ok(())
+            let max_side = if cfg!(target_os = "ios") { 2048 } else { 4096 };
+            self.job(a, "image", format!("Membuka {}", m.name), move |_, a, _| {
+                match load_image(Path::new(&a.media.path), max_side) {
+                    Ok(f) => {
+                        *a.image.write().unwrap() = Some(Arc::new(f));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        *a.error.lock().unwrap() = Some(msg.clone());
+                        crate::sistem::log(&format!("gagal memuat gambar: {msg}"));
+                        Err(e)
+                    }
+                }
             });
         }
         if m.has_audio {
