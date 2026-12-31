@@ -1,4 +1,5 @@
 //! Rekam suara dari mikrofon. Hanya berjalan setelah pengguna menekan tombol rekam.
+#[cfg(not(target_os = "ios"))]
 use crate::media::{probe, tail, tool};
 use crate::model::Media;
 use anyhow::{Result, anyhow, bail};

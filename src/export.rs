@@ -1,7 +1,10 @@
 //! Ekspor: dekode sumber asli, gabung di GPU, kodekan dengan NVENC/AMF/CPU.
 use crate::audio::Mixer;
 use crate::compositor::{Compositor, Group, Item, Nv12, Tex, align, new_texture};
+#[cfg(not(target_os = "ios"))]
 use crate::media::{Frame, Library, Running, spawn, tail, tool, video_filter};
+#[cfg(target_os = "ios")]
+use crate::media::{Frame, Library, Running, tail};
 use crate::model::*;
 use crate::scene::{Layer, Source, evaluate, fitted};
 use crate::text::TextRenderer;
@@ -9,12 +12,22 @@ use anyhow::{Context, Result, anyhow, bail};
 use eframe::wgpu;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+#[cfg(not(target_os = "ios"))]
 use std::io::{Read, Write};
+#[cfg(target_os = "ios")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+#[cfg(not(target_os = "ios"))]
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+#[cfg(target_os = "ios")]
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+#[cfg(not(target_os = "ios"))]
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(target_os = "ios")]
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

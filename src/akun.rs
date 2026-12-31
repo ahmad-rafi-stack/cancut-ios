@@ -5,10 +5,7 @@ use crate::sistem::{self, PONSEL};
 #[cfg(not(target_os = "ios"))]
 use crate::update::VERSION;
 use crate::secrets;
-#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, anyhow, bail, ensure};
-#[cfg(target_os = "ios")]
-use anyhow::{Context, Result, bail, ensure};
 #[cfg(not(target_os = "ios"))]
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
