@@ -5,7 +5,7 @@ use super::{App, Tab, Want, clock};
 use crate::commands::{ClipPatch, Command, TextPatch};
 use crate::look::FILTERS;
 use crate::model::*;
-use crate::tools::SPEECH_MODELS;
+use crate::tools::usable_speech_models;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use egui_phosphor::regular as ic;
 
@@ -493,11 +493,15 @@ impl App {
     }
 
     pub(crate) fn model_picker(&mut self, ui: &mut egui::Ui) {
-        let cur = SPEECH_MODELS.iter().find(|m| m.id == self.settings.whisper_model).unwrap_or(&SPEECH_MODELS[1]);
+        let models = usable_speech_models();
+        let cur = models.iter().find(|m| m.id == self.settings.whisper_model).unwrap_or(&models[1]);
+        if self.settings.whisper_model != cur.id {
+            self.settings.whisper_model = cur.id.to_string();
+        }
         let old = (self.settings.whisper_model.clone(), self.settings.language.clone());
         ui.label("Model suara");
         egui::ComboBox::from_id_salt("model-suara").width(ui.available_width() - 10.0).selected_text(cur.label).show_ui(ui, |ui| {
-            for m in &SPEECH_MODELS {
+            for m in models {
                 ui.selectable_value(&mut self.settings.whisper_model, m.id.to_string(), m.label);
             }
         });

@@ -87,7 +87,7 @@ impl Default for Settings {
             models: BTreeMap::new(),
             local_url: "http://localhost:11434/v1".into(),
             export_dir: String::new(),
-            whisper_model: "base".into(),
+            whisper_model: if cfg!(target_os = "ios") { "base-q5_1" } else { "base" }.into(),
             language: "id".into(),
             snap: true,
             pack: crate::sistem::PONSEL,

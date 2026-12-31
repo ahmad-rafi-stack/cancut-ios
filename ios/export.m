@@ -48,7 +48,7 @@ static void write_err(char *buf, size_t cap, NSString *msg) {
 @implementation CanCutIosDecoderObj
 @end
 
-void *cancut_ios_decoder_open(const char *path, double start_secs, uint32_t target_w, uint32_t target_h, double target_fps, char *err_buf, size_t err_cap) {
+void *cancut_ios_decoder_open_range(const char *path, double start_secs, double dur_secs, uint32_t target_w, uint32_t target_h, double target_fps, char *err_buf, size_t err_cap) {
     if (!path || target_w < 2 || target_h < 2) {
         write_err(err_buf, err_cap, @"Argumen dekoder ekspor tidak valid");
         return NULL;
@@ -107,9 +107,10 @@ void *cancut_ios_decoder_open(const char *path, double start_secs, uint32_t targ
             write_err(err_buf, err_cap, err.localizedDescription ?: @"Gagal membuka dekoder ekspor");
             return NULL;
         }
-        if (start_secs > 0.0) {
-            CMTime st = CMTimeMakeWithSeconds(start_secs, 600);
-            reader.timeRange = CMTimeRangeMake(st, kCMTimePositiveInfinity);
+        if (start_secs > 0.0 || dur_secs > 0.0) {
+            CMTime st = CMTimeMakeWithSeconds(MAX(start_secs, 0.0), 600);
+            CMTime du = dur_secs > 0.0 ? CMTimeMakeWithSeconds(dur_secs, 600) : kCMTimePositiveInfinity;
+            reader.timeRange = CMTimeRangeMake(st, du);
         }
 
         // NV12 BT.709 video range (cocok dengan shader.wgsl fetch NV12).
@@ -136,6 +137,10 @@ void *cancut_ios_decoder_open(const char *path, double start_secs, uint32_t targ
         obj.height = target_h;
         return (__bridge_retained void *)obj;
     }
+}
+
+void *cancut_ios_decoder_open(const char *path, double start_secs, uint32_t target_w, uint32_t target_h, double target_fps, char *err_buf, size_t err_cap) {
+    return cancut_ios_decoder_open_range(path, start_secs, 0.0, target_w, target_h, target_fps, err_buf, err_cap);
 }
 
 /// Hasil: 1 = frame terbaca, 0 = selesai (EOF), -1 = galat.
@@ -917,6 +922,204 @@ int cancut_ios_save_to_photos(const char *path, int is_video, char *err_buf, siz
 
         if (!saved) {
             write_err(err_buf, err_cap, saveErr.localizedDescription ?: @"Gagal menyimpan ke Apple Photos");
+            return 0;
+        }
+        return 1;
+    }
+}
+
+// ============================================================================
+// 4. Penulis Audio-Only AAC (M4A) dari Raw f32le 48 kHz Stereo (Tahap 2B ubah.rs)
+// ============================================================================
+
+int cancut_ios_write_m4a(const char *raw_f32_path, const char *out_path, uint32_t audio_kbps, CanCutCancelCb cancel_cb, void *cancel_ctx, char *err_buf, size_t err_cap) {
+    if (!raw_f32_path || !out_path) {
+        write_err(err_buf, err_cap, @"Argumen konversi M4A tidak valid");
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *op = ns_from_cstr(out_path);
+        if (!op) {
+            write_err(err_buf, err_cap, @"Lokasi keluaran M4A tidak valid");
+            return 0;
+        }
+        FILE *fp = fopen(raw_f32_path, "rb");
+        if (!fp) {
+            write_err(err_buf, err_cap, @"File sumber audio sementara tidak bisa dibuka");
+            return 0;
+        }
+
+        NSURL *url = [NSURL fileURLWithPath:op];
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+
+        NSError *err = nil;
+        AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeAppleM4A error:&err];
+        if (!writer) {
+            fclose(fp);
+            write_err(err_buf, err_cap, err.localizedDescription ?: @"Gagal membuat encoder M4A");
+            return 0;
+        }
+        writer.shouldOptimizeForNetworkUse = YES;
+
+        AudioChannelLayout acl;
+        memset(&acl, 0, sizeof(acl));
+        acl.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+        NSDictionary *audioSettings = @{
+            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: @48000,
+            AVNumberOfChannelsKey: @2,
+            AVEncoderBitRateKey: @((NSInteger)(audio_kbps > 0 ? audio_kbps : 192) * 1000),
+            AVChannelLayoutKey: [NSData dataWithBytes:&acl length:sizeof(acl)],
+        };
+        AVAssetWriterInput *aIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audioSettings];
+        aIn.expectsMediaDataInRealTime = NO;
+        if (![writer canAddInput:aIn]) {
+            fclose(fp);
+            write_err(err_buf, err_cap, @"Encoder AAC M4A tidak didukung");
+            return 0;
+        }
+        [writer addInput:aIn];
+
+        AudioStreamBasicDescription asbd;
+        memset(&asbd, 0, sizeof(asbd));
+        asbd.mSampleRate = 48000.0;
+        asbd.mFormatID = kAudioFormatLinearPCM;
+        asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+        asbd.mBytesPerPacket = 4;
+        asbd.mFramesPerPacket = 1;
+        asbd.mBytesPerFrame = 4;
+        asbd.mChannelsPerFrame = 2;
+        asbd.mBitsPerChannel = 16;
+
+        CMAudioFormatDescriptionRef fmt = NULL;
+        OSStatus fmtSt = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, sizeof(acl), &acl, 0, NULL, NULL, &fmt);
+        if (fmtSt != noErr || !fmt) {
+            fclose(fp);
+            write_err(err_buf, err_cap, @"Gagal menyiapkan format audio M4A");
+            return 0;
+        }
+
+        if (![writer startWriting]) {
+            CFRelease(fmt);
+            fclose(fp);
+            write_err(err_buf, err_cap, format_writer_error(writer, @"Gagal memulai penulisan M4A"));
+            return 0;
+        }
+        [writer startSessionAtSourceTime:kCMTimeZero];
+
+        dispatch_queue_t q = dispatch_queue_create("id.cancut.m4a", DISPATCH_QUEUE_SERIAL);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block int64_t sentFrames = 0;
+        __block BOOL cancelled = NO;
+        __block BOOL signaled = NO;
+        __block NSString *failMsg = nil;
+
+        [aIn requestMediaDataWhenReadyOnQueue:q usingBlock:^{
+            while (aIn.isReadyForMoreMediaData) {
+                @autoreleasepool {
+                    if (signaled) {
+                        return;
+                    }
+                    if (cancel_cb && cancel_cb(cancel_ctx) != 0) {
+                        cancelled = YES;
+                        [writer cancelWriting];
+                        signaled = YES;
+                        dispatch_semaphore_signal(done);
+                        return;
+                    }
+                    if (writer.status != AVAssetWriterStatusWriting) {
+                        failMsg = format_writer_error(writer, @"Encoder M4A berhenti");
+                        signaled = YES;
+                        dispatch_semaphore_signal(done);
+                        return;
+                    }
+                    float fbuf[2048 * 2];
+                    size_t got = fread(fbuf, sizeof(float) * 2, 2048, fp);
+                    if (got == 0) {
+                        [aIn markAsFinished];
+                        signaled = YES;
+                        dispatch_semaphore_signal(done);
+                        return;
+                    }
+                    int16_t pcm[2048 * 2];
+                    for (size_t i = 0; i < got * 2; i++) {
+                        float v = fbuf[i];
+                        if (!isfinite(v)) v = 0.0f;
+                        else if (v > 1.0f) v = 1.0f;
+                        else if (v < -1.0f) v = -1.0f;
+                        pcm[i] = (int16_t)llroundf(v * 32767.0f);
+                    }
+                    size_t bytes = got * 4;
+                    CMBlockBufferRef block = NULL;
+                    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+                        kCFAllocatorDefault, NULL, bytes, kCFAllocatorDefault, NULL, 0, bytes,
+                        kCMBlockBufferAssureMemoryNowFlag, &block
+                    );
+                    if (st != kCMBlockBufferNoErr || !block) {
+                        failMsg = @"Gagal mengalokasikan blok audio M4A";
+                        [writer cancelWriting];
+                        signaled = YES;
+                        dispatch_semaphore_signal(done);
+                        return;
+                    }
+                    st = CMBlockBufferReplaceDataBytes(pcm, block, 0, bytes);
+                    if (st != kCMBlockBufferNoErr) {
+                        CFRelease(block);
+                        failMsg = @"Gagal menyalin sampel audio M4A";
+                        [writer cancelWriting];
+                        signaled = YES;
+                        dispatch_semaphore_signal(done);
+                        return;
+                    }
+                    CMSampleBufferRef sb = NULL;
+                    st = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                        kCFAllocatorDefault, block, fmt, (CMItemCount)got, CMTimeMake(sentFrames, 48000), NULL, &sb
+                    );
+                    CFRelease(block);
+                    if (st != noErr || !sb) {
+                        failMsg = @"Gagal membuat sample buffer M4A";
+                        [writer cancelWriting];
+                        signaled = YES;
+                        dispatch_semaphore_signal(done);
+                        return;
+                    }
+                    BOOL ok = [aIn appendSampleBuffer:sb];
+                    CFRelease(sb);
+                    if (!ok) {
+                        failMsg = format_writer_error(writer, @"Gagal mengirim audio ke encoder M4A");
+                        [writer cancelWriting];
+                        signaled = YES;
+                        dispatch_semaphore_signal(done);
+                        return;
+                    }
+                    sentFrames += (int64_t)got;
+                }
+            }
+        }];
+
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        dispatch_sync(q, ^{});
+        fclose(fp);
+        CFRelease(fmt);
+
+        if (cancelled) {
+            [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+            write_err(err_buf, err_cap, @"Dibatalkan");
+            return 0;
+        }
+        if (failMsg || writer.status != AVAssetWriterStatusWriting) {
+            [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+            write_err(err_buf, err_cap, failMsg ?: format_writer_error(writer, @"Konversi M4A gagal"));
+            return 0;
+        }
+        dispatch_semaphore_t finSem = dispatch_semaphore_create(0);
+        [writer finishWritingWithCompletionHandler:^{
+            dispatch_semaphore_signal(finSem);
+        }];
+        dispatch_semaphore_wait(finSem, DISPATCH_TIME_FOREVER);
+        if (writer.status != AVAssetWriterStatusCompleted) {
+            [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+            write_err(err_buf, err_cap, format_writer_error(writer, @"Finalisasi file M4A gagal"));
             return 0;
         }
         return 1;

@@ -17,6 +17,7 @@ type CancelCb = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 unsafe extern "C" {
     fn cancut_ios_decoder_open(path: *const c_char, start_secs: f64, target_w: u32, target_h: u32, target_fps: f64, err_buf: *mut c_char, err_cap: usize) -> *mut c_void;
+    fn cancut_ios_decoder_open_range(path: *const c_char, start_secs: f64, dur_secs: f64, target_w: u32, target_h: u32, target_fps: f64, err_buf: *mut c_char, err_cap: usize) -> *mut c_void;
     fn cancut_ios_decoder_next(handle: *mut c_void, dst_nv12: *mut u8, dst_len: usize, out_pts_secs: *mut f64, err_buf: *mut c_char, err_cap: usize) -> c_int;
     fn cancut_ios_decoder_close(handle: *mut c_void);
 
@@ -35,6 +36,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn cancut_ios_writer_video(handle: *mut c_void, frame_idx: u64, nv12: *const u8, len: usize, cancel_cb: CancelCb, cancel_ctx: *mut c_void, err_buf: *mut c_char, err_cap: usize) -> c_int;
     fn cancut_ios_writer_finish(handle: *mut c_void, cancel: c_int, err_buf: *mut c_char, err_cap: usize) -> c_int;
+    fn cancut_ios_write_m4a(raw_f32_path: *const c_char, out_path: *const c_char, audio_kbps: u32, cancel_cb: CancelCb, cancel_ctx: *mut c_void, err_buf: *mut c_char, err_cap: usize) -> c_int;
 }
 
 static IOS_NV_ID: AtomicU64 = AtomicU64::new(1);
@@ -86,6 +88,39 @@ impl IosDecoder {
         Ok(IosDecoder { handle, fps, w, h, next: first, cur_pts: None, cur: None, ended: false })
     }
 
+    /// Buka dekoder NV12 untuk rentang waktu tertentu (`dur_secs <= 0.0` berarti sampai akhir video).
+    pub(crate) fn open_range(path: &Path, start_secs: f64, dur_secs: f64, w: u32, h: u32, fps: f64) -> Result<Self> {
+        let cp = cpath(path)?;
+        let mut err = [0u8; 512];
+        let handle = unsafe { cancut_ios_decoder_open_range(cp.as_ptr(), start_secs, dur_secs, w, h, fps, err.as_mut_ptr().cast(), err.len()) };
+        if handle.is_null() {
+            bail!("{}", err_str(&err));
+        }
+        Ok(IosDecoder { handle, fps, w, h, next: 0, cur_pts: None, cur: None, ended: false })
+    }
+
+    /// Baca 1 frame NV12 langsung ke buffer tujuan; mengembalikan `Ok(Some(pts_secs))` atau `Ok(None)` saat EOF.
+    pub(crate) fn next_raw(&mut self, dst: &mut [u8]) -> Result<Option<f64>> {
+        let mut pts = -1.0f64;
+        let mut err = [0u8; 512];
+        let r = unsafe { cancut_ios_decoder_next(self.handle, dst.as_mut_ptr(), dst.len(), &mut pts, err.as_mut_ptr().cast(), err.len()) };
+        match r {
+            1 => {
+                let p = if pts >= 0.0 && pts.is_finite() { pts } else { self.next as f64 / self.fps };
+                self.next += 1;
+                Ok(Some(p))
+            }
+            0 => {
+                self.ended = true;
+                Ok(None)
+            }
+            _ => {
+                self.ended = true;
+                bail!("{}", err_str(&err));
+            }
+        }
+    }
+
     pub fn frame(&mut self, t: Ticks, name: &str) -> Result<Arc<Nv12>> {
         let target = secs(t.max(0));
         let half = 0.5 / self.fps;
@@ -131,15 +166,15 @@ impl Drop for IosDecoder {
 
 // ---------- Hardware VideoToolbox Pull-Driven Writer ----------
 
-struct IosWriter {
+pub(crate) struct IosWriter {
     handle: *mut c_void,
 }
 
 impl IosWriter {
     #[allow(clippy::too_many_arguments)]
-    fn open(out: &Path, wav: &Path, is_mov: bool, w: u32, h: u32, fps: u32, video_kbps: u32, audio_kbps: u32, is_hevc: bool) -> Result<Self> {
+    pub(crate) fn open(out: &Path, wav: &Path, is_mov: bool, w: u32, h: u32, fps: u32, video_kbps: u32, audio_kbps: u32, is_hevc: bool) -> Result<Self> {
         let cp = cpath(out)?;
-        let wp = cpath(wav)?;
+        let wp = if wav.as_os_str().is_empty() { CString::new("").unwrap() } else { cpath(wav)? };
         let mut err = [0u8; 512];
         let handle = unsafe {
             cancut_ios_writer_open(
@@ -162,7 +197,7 @@ impl IosWriter {
         Ok(IosWriter { handle })
     }
 
-    fn video(&mut self, frame_idx: u64, nv12: &[u8], cancel: &AtomicBool) -> Result<()> {
+    pub(crate) fn video(&mut self, frame_idx: u64, nv12: &[u8], cancel: &AtomicBool) -> Result<()> {
         let mut err = [0u8; 512];
         let r = unsafe {
             cancut_ios_writer_video(
@@ -183,7 +218,7 @@ impl IosWriter {
         }
     }
 
-    fn finish(mut self, cancel: bool) -> Result<()> {
+    pub(crate) fn finish(mut self, cancel: bool) -> Result<()> {
         let h = std::mem::replace(&mut self.handle, std::ptr::null_mut());
         if h.is_null() {
             return Ok(());
@@ -195,6 +230,28 @@ impl IosWriter {
         }
         Ok(())
     }
+}
+
+/// Konversi file raw `f32le` 48 kHz stereo menjadi file audio AAC `.m4a`.
+pub(crate) fn write_m4a(raw_f32_path: &Path, out_path: &Path, audio_kbps: u32, cancel: &AtomicBool) -> Result<()> {
+    let rp = cpath(raw_f32_path)?;
+    let op = cpath(out_path)?;
+    let mut err = [0u8; 512];
+    let ok = unsafe {
+        cancut_ios_write_m4a(
+            rp.as_ptr(),
+            op.as_ptr(),
+            audio_kbps,
+            is_cancelled,
+            (cancel as *const AtomicBool as *mut AtomicBool).cast(),
+            err.as_mut_ptr().cast(),
+            err.len(),
+        )
+    };
+    if ok == 0 {
+        bail!("{}", err_str(&err));
+    }
+    Ok(())
 }
 
 impl Drop for IosWriter {

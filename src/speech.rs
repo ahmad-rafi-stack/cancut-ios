@@ -10,7 +10,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use anyhow::{Result, anyhow, bail};
 #[cfg(not(target_os = "ios"))]
 use std::io::{BufRead, BufReader};
-#[cfg(not(target_os = "ios"))]
 use std::path::Path;
 #[cfg(not(target_os = "ios"))]
 use std::process::Command;
@@ -18,7 +17,7 @@ use std::sync::Arc;
 
 pub fn available() -> bool {
     if cfg!(target_os = "ios") {
-        return false;
+        return true;
     }
     crate::tools::program("whisper", "whisper-cli").is_some()
 }
@@ -38,7 +37,6 @@ pub const LANGUAGES: [(&str, &str); 100] = [
 ];
 
 /// Siapkan model suara; diunduh bila pengguna baru pertama memakainya.
-#[cfg(not(target_os = "ios"))]
 fn model(j: &Job, id: &str) -> Result<std::path::PathBuf> {
     if let Some(m) = crate::tools::speech_model(id)
         && crate::tools::speech_model_path(m.id).is_none()
@@ -93,16 +91,197 @@ fn voice(l: &Library, a: &Asset, name: &str) -> Result<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "ios")]
-pub fn transcribe(lib: &Arc<Library>, a: &Arc<Asset>, _: &str, _: &str) {
-    lib.job(a, "transcript", format!("Transkrip {}", a.media.name), |_, _, _| bail!("Subtitle otomatis lokal (whisper) belum tersedia di iOS Tahap 1"));
+mod ios_whisper {
+    use super::*;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::sync::Mutex;
+
+    type CancelCb = extern "C" fn(*mut c_void) -> c_int;
+    type ProgressCb = extern "C" fn(*mut c_void, c_int);
+    type SegmentCb = extern "C" fn(*mut c_void, i64, i64, *const c_char);
+
+    unsafe extern "C" {
+        fn cancut_ios_whisper_run(
+            model_path: *const c_char,
+            samples: *const f32,
+            n_samples: c_int,
+            lang: *const c_char,
+            max_len: c_int,
+            split_on_word: c_int,
+            prompt: *const c_char,
+            n_threads: c_int,
+            cancel_cb: CancelCb,
+            progress_cb: ProgressCb,
+            seg_cb: SegmentCb,
+            cb_ctx: *mut c_void,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+    }
+
+    // Pastikan maksimal hanya 1 model Whisper yang dimuat di RAM 3 GB iPhone dalam satu waktu.
+    static WHISPER_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Busy;
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            crate::sistem::busy(false);
+        }
+    }
+
+    fn cstr(s: &str) -> CString {
+        CString::new(s.replace('\0', " ")).unwrap_or_else(|_| CString::new("").unwrap())
+    }
+
+    pub(super) fn run(
+        lib: &Library,
+        samples: &[f32],
+        mp: &Path,
+        lang: &str,
+        max_len: i32,
+        split_on_word: bool,
+        prompt: Option<&str>,
+        j: &Job,
+    ) -> Result<Vec<(Ticks, Ticks, String)>> {
+        if samples.is_empty() {
+            bail!("Klip ini tidak memiliki suara untuk ditranskrip");
+        }
+        let _guard = WHISPER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if j.cancelled() {
+            bail!("Dibatalkan");
+        }
+        crate::sistem::busy(true);
+        let _busy = Busy;
+        // Bebaskan cache frame preview sebelum memuat bobot Whisper (krusial di RAM 3 GB).
+        lib.clear_frame_cache();
+
+        struct Ctx<'a> {
+            j: &'a Job,
+            out: Vec<(Ticks, Ticks, String)>,
+        }
+        extern "C" fn on_cancel(ctx: *mut c_void) -> c_int {
+            let c = unsafe { &*(ctx as *const Ctx<'_>) };
+            c.j.cancelled() as c_int
+        }
+        extern "C" fn on_progress(ctx: *mut c_void, progress: c_int) {
+            let c = unsafe { &*(ctx as *const Ctx<'_>) };
+            let p = (progress as f32 / 100.0).clamp(0.0, 1.0);
+            c.j.set(0.3 + 0.7 * p);
+        }
+        extern "C" fn on_segment(ctx: *mut c_void, from_ms: i64, to_ms: i64, text: *const c_char) {
+            if text.is_null() {
+                return;
+            }
+            let c = unsafe { &mut *(ctx as *mut Ctx<'_>) };
+            let raw = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+            if let Some(seg) = clean_segment(from_ms, to_ms, &raw) {
+                c.out.push(seg);
+            }
+        }
+
+        let cm = cstr(&mp.to_string_lossy());
+        let cl = cstr(lang);
+        let cp = prompt.map(cstr);
+        let p_ptr = cp.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let n_samples = samples.len().min(c_int::MAX as usize) as c_int;
+        let mut ctx = Ctx { j, out: Vec::new() };
+        let mut err = [0u8; 512];
+
+        // 2 thread optimal untuk 2 core performa Apple A10 tanpa mengganggu UI.
+        let rc = unsafe {
+            cancut_ios_whisper_run(
+                cm.as_ptr(),
+                samples.as_ptr(),
+                n_samples,
+                cl.as_ptr(),
+                max_len as c_int,
+                split_on_word as c_int,
+                p_ptr,
+                2,
+                on_cancel,
+                on_progress,
+                on_segment,
+                (&mut ctx as *mut Ctx<'_>).cast(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        if rc == 0 || j.cancelled() {
+            bail!("Dibatalkan");
+        }
+        if rc < 0 {
+            let n = err.iter().position(|&b| b == 0).unwrap_or(err.len());
+            let msg = String::from_utf8_lossy(&err[..n]);
+            bail!("{}", if msg.trim().is_empty() { "Transkrip Whisper gagal" } else { msg.as_ref() });
+        }
+        j.set(1.0);
+        Ok(ctx.out)
+    }
+
+    /// Downsample 48 kHz stereo -> 16 kHz mono f32 (rasio tepat 3:1 dengan filter rata-rata 3-tap).
+    pub(super) fn downsample_48k_to_16k(stereo: &[[f32; 2]]) -> Vec<f32> {
+        stereo
+            .chunks_exact(3)
+            .map(|c| {
+                let s0 = (c[0][0] + c[0][1]) * 0.5;
+                let s1 = (c[1][0] + c[1][1]) * 0.5;
+                let s2 = (c[2][0] + c[2][1]) * 0.5;
+                (s0 + s1 + s2) / 3.0
+            })
+            .collect()
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn transcribe(lib: &Arc<Library>, a: &Arc<Asset>, id: &str, lang: &str) {
+    let (id, lang) = (id.to_string(), lang.to_string());
+    lib.job(a, "transcript", format!("Transkrip {}", a.media.name), move |l, a, j| {
+        let mp = model(j, &id)?;
+        let samples = crate::media_ios::extract_pcm16k_f32(Path::new(&a.media.path), 0.0, 0.0, &j.cancel)?;
+        let v = ios_whisper::run(l, &samples, &mp, &lang, 42, true, None, j)?;
+        drop(samples);
+        std::fs::write(l.file(&a.key, "transcript.json"), serde_json::to_vec(&v)?)?;
+        *a.transcript.write().unwrap() = Some(Arc::new(v));
+        l.finish(a, "transcript");
+        Ok(())
+    });
 }
 #[cfg(target_os = "ios")]
-pub fn words(lib: &Arc<Library>, a: &Arc<Asset>, _: &str, _: &str) {
-    lib.job(a, "words", format!("Mencari kata pengisi di {}", a.media.name), |_, _, _| bail!("Pencarian kata pengisi (whisper) belum tersedia di iOS Tahap 1"));
+pub fn words(lib: &Arc<Library>, a: &Arc<Asset>, id: &str, lang: &str) {
+    let (id, lang) = (id.to_string(), lang.to_string());
+    lib.job(a, "words", format!("Mencari kata pengisi di {}", a.media.name), move |l, a, j| {
+        let mp = model(j, &id)?;
+        let samples = crate::media_ios::extract_pcm16k_f32(Path::new(&a.media.path), 0.0, 0.0, &j.cancel)?;
+        let hint = if lang == "id" { "Eee, jadi, em, anu... hmm, ya, ehm, begitu. Um, uh, eee, terus..." } else { "Um, so, uh, like... hmm, you know, er, ah. Umm, uhh, well..." };
+        let v = ios_whisper::run(l, &samples, &mp, &lang, 1, true, Some(hint), j)?;
+        drop(samples);
+        std::fs::write(l.file(&a.key, "words.json"), serde_json::to_vec(&v)?)?;
+        *a.words.write().unwrap() = Some(Arc::new(v));
+        l.finish(a, "words");
+        Ok(())
+    });
 }
 #[cfg(target_os = "ios")]
-pub fn lyrics(_: &Arc<Library>, _: &Media, _: (Ticks, Ticks), _: &str, _: &str, _: &Job) -> Result<Vec<(Ticks, Ticks, String)>> {
-    bail!("Pengenalan lirik (whisper) belum tersedia di iOS Tahap 1")
+pub fn lyrics(l: &Arc<Library>, m: &Media, range: (Ticks, Ticks), id: &str, lang: &str, j: &Job) -> Result<Vec<(Ticks, Ticks, String)>> {
+    let a = l.asset(m);
+    let mp = model(j, id)?;
+    l.wait_ready(&a, &j.cancel)?;
+    let pcm = a.pcm.read().unwrap().clone().ok_or_else(|| anyhow!("Klip ini tidak punya suara"))?;
+    let mut d: Vec<[f32; 2]> = (range.0 / TICKS_PER_SAMPLE..range.1 / TICKS_PER_SAMPLE).map(|i| pcm.get(i)).collect();
+    let side = d.iter().step_by(7).map(|v| (v[0] - v[1]).abs()).sum::<f32>() / d.iter().step_by(7).map(|v| v[0].abs() + v[1].abs()).sum::<f32>().max(1e-6);
+    if side > 0.05 {
+        let v = d.clone();
+        crate::sound::process(&mut d, &Sound { vocals: Vocals::Only, ..Default::default() });
+        d.iter_mut().zip(v).for_each(|(x, o)| *x = [x[0] + o[0] * 0.15, x[1] + o[1] * 0.15]);
+    }
+    let samples = ios_whisper::downsample_48k_to_16k(&d);
+    drop(d);
+    let hint = if lang == "id" { "Lirik lagu:" } else { "Song lyrics:" };
+    let v = ios_whisper::run(l, &samples, &mp, lang, 46, true, Some(hint), j)?;
+    if v.is_empty() {
+        bail!("Tidak ada kata yang terdengar jelas di lagu ini");
+    }
+    Ok(v)
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -176,19 +355,20 @@ pub fn lyrics(l: &Arc<Library>, m: &Media, range: (Ticks, Ticks), id: &str, lang
     Ok(v)
 }
 
+fn clean_segment(a: i64, b: i64, raw: &str) -> Option<(Ticks, Ticks, String)> {
+    let t = raw.trim();
+    // Lirik ditulis di antara not balok; hanya notnya yang dibuang.
+    let t = if t.starts_with('♪') { t.trim_matches(|c: char| c == '♪' || c.is_whitespace()) } else { t };
+    let noise = t.is_empty() || (t.starts_with(['[', '(', '*']) && t.ends_with([']', ')', '*']));
+    (!noise && b > a).then(|| (a * TPS / 1000, b * TPS / 1000, t.to_string()))
+}
+
 /// Baca keluaran JSON whisper.cpp; buang penanda bunyi seperti [MUSIC].
 pub fn parse(s: &str) -> Result<Vec<(Ticks, Ticks, String)>> {
     let j: serde_json::Value = serde_json::from_str(s)?;
     let items = j["transcription"].as_array().ok_or_else(|| anyhow!("Format transkrip tidak dikenal"))?;
     Ok(items
         .iter()
-        .filter_map(|i| {
-            let (a, b) = (i["offsets"]["from"].as_i64()?, i["offsets"]["to"].as_i64()?);
-            let t = i["text"].as_str()?.trim();
-            // Lirik ditulis di antara not balok; hanya notnya yang dibuang.
-            let t = if t.starts_with('♪') { t.trim_matches(|c: char| c == '♪' || c.is_whitespace()) } else { t };
-            let noise = t.is_empty() || (t.starts_with(['[', '(', '*']) && t.ends_with([']', ')', '*']));
-            (!noise && b > a).then(|| (a * TPS / 1000, b * TPS / 1000, t.to_string()))
-        })
+        .filter_map(|i| clean_segment(i["offsets"]["from"].as_i64()?, i["offsets"]["to"].as_i64()?, i["text"].as_str()?))
         .collect())
 }

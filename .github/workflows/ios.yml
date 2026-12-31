@@ -56,6 +56,12 @@ jobs:
           restore-keys: |
             ios-${{ runner.os }}-
 
+      - name: Cache pustaka statis whisper.cpp iOS
+        uses: actions/cache@v6
+        with:
+          path: target/ios/whisper-v1.7.6
+          key: ios-whisper-v1.7.6-a10-ios15-v2
+
       - name: Bangun & kemas CanCut-iOS.ipa
         env:
           BUILD_NUM: ${{ github.run_number }}

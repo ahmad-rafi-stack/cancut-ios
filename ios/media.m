@@ -999,3 +999,154 @@ int cancut_ios_quick_cover(const char *video_path, double at_secs, const char *o
         return 1;
     }
 }
+
+// ---------- Gambar Diam / Freeze Frame (AVAssetImageGenerator -> PNG) ----------
+
+int cancut_ios_freeze_frame(const char *video_path, double at_secs, const char *out_png_path, char *err_buf, size_t err_cap) {
+    if (!video_path || !out_png_path) {
+        write_err(err_buf, err_cap, @"Argumen gambar diam tidak valid");
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *vp = ns_from_cstr(video_path);
+        NSString *op = ns_from_cstr(out_png_path);
+        if (!vp || !op) {
+            write_err(err_buf, err_cap, @"Lokasi file gambar diam tidak valid");
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:vp];
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @YES }];
+        AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        gen.appliesPreferredTrackTransform = YES;
+        gen.maximumSize = CGSizeZero;
+        gen.requestedTimeToleranceBefore = kCMTimeZero;
+        gen.requestedTimeToleranceAfter = kCMTimeZero;
+
+        CMTime t = CMTimeMakeWithSeconds(MAX(at_secs, 0.0), 600);
+        NSError *err = nil;
+        CGImageRef img = [gen copyCGImageAtTime:t actualTime:NULL error:&err];
+        if (!img) {
+            // Fallback toleransi kecil di dekat akhir video bila frame tepat di timestamp tidak tersedia.
+            gen.requestedTimeToleranceBefore = CMTimeMakeWithSeconds(0.1, 600);
+            gen.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(0.1, 600);
+            err = nil;
+            img = [gen copyCGImageAtTime:t actualTime:NULL error:&err];
+        }
+        if (!img) {
+            write_err(err_buf, err_cap, err.localizedDescription ?: @"Gagal mengambil gambar diam dari video");
+            return 0;
+        }
+
+        NSURL *dst = [NSURL fileURLWithPath:op];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)dst, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+        if (!dest) {
+            CGImageRelease(img);
+            write_err(err_buf, err_cap, @"Gagal menulis file PNG gambar diam");
+            return 0;
+        }
+        CGImageDestinationAddImage(dest, img, NULL);
+        BOOL ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+        CGImageRelease(img);
+        if (!ok) {
+            write_err(err_buf, err_cap, @"Gagal menyimpan PNG gambar diam");
+            return 0;
+        }
+        return 1;
+    }
+}
+
+// ---------- Ekstraksi Audio 16 kHz Mono Float32 (untuk whisper.cpp Tahap 2C) ----------
+
+int cancut_ios_make_pcm16k_f32(const char *path, double start_secs, double dur_secs, CanCutBytesCb cb, void *ctx, char *err_buf, size_t err_cap) {
+    if (!path || !cb) {
+        write_err(err_buf, err_cap, @"Argumen ekstraksi audio 16 kHz tidak valid");
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *p = ns_from_cstr(path);
+        if (!p) {
+            write_err(err_buf, err_cap, @"Lokasi file audio tidak valid");
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:p];
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @YES }];
+        NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+        if (tracks.count == 0) {
+            write_err(err_buf, err_cap, @"Media ini tidak memiliki suara");
+            return 0;
+        }
+        NSError *err = nil;
+        AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&err];
+        if (!reader) {
+            write_err(err_buf, err_cap, err.localizedDescription ?: @"Gagal membuka pembaca audio");
+            return 0;
+        }
+        if (start_secs > 0.0 || dur_secs > 0.0) {
+            CMTime st = CMTimeMakeWithSeconds(MAX(start_secs, 0.0), 600);
+            CMTime du = dur_secs > 0.0 ? CMTimeMakeWithSeconds(dur_secs, 600) : kCMTimePositiveInfinity;
+            reader.timeRange = CMTimeRangeMake(st, du);
+        }
+        NSDictionary *settings = @{
+            AVFormatIDKey: @(kAudioFormatLinearPCM),
+            AVSampleRateKey: @16000,
+            AVNumberOfChannelsKey: @1,
+            AVLinearPCMBitDepthKey: @32,
+            AVLinearPCMIsFloatKey: @YES,
+            AVLinearPCMIsBigEndianKey: @NO,
+            AVLinearPCMIsNonInterleaved: @NO,
+        };
+        AVAssetReaderAudioMixOutput *out = [AVAssetReaderAudioMixOutput assetReaderAudioMixOutputWithAudioTracks:tracks audioSettings:settings];
+        out.alwaysCopiesSampleData = NO;
+        if (![reader canAddOutput:out]) {
+            write_err(err_buf, err_cap, @"Format audio 16 kHz tidak didukung untuk media ini");
+            return 0;
+        }
+        [reader addOutput:out];
+        if (![reader startReading]) {
+            write_err(err_buf, err_cap, reader.error.localizedDescription ?: @"Gagal mulai membaca suara");
+            return 0;
+        }
+
+        BOOL aborted = NO;
+        while (reader.status == AVAssetReaderStatusReading) {
+            @autoreleasepool {
+                CMSampleBufferRef sb = [out copyNextSampleBuffer];
+                if (!sb) {
+                    break;
+                }
+                CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sb);
+                if (block) {
+                    size_t totalLen = CMBlockBufferGetDataLength(block);
+                    size_t offset = 0;
+                    while (offset < totalLen) {
+                        char *ptr = NULL;
+                        size_t chunkLen = 0;
+                        OSStatus st = CMBlockBufferGetDataPointer(block, offset, &chunkLen, NULL, &ptr);
+                        if (st != kCMBlockBufferNoErr || !ptr || chunkLen == 0) {
+                            break;
+                        }
+                        if (cb(ctx, (const uint8_t *)ptr, chunkLen) != 0) {
+                            aborted = YES;
+                            break;
+                        }
+                        offset += chunkLen;
+                    }
+                }
+                CFRelease(sb);
+                if (aborted) {
+                    [reader cancelReading];
+                    break;
+                }
+            }
+        }
+        if (aborted) {
+            return 0;
+        }
+        if (reader.status == AVAssetReaderStatusFailed) {
+            write_err(err_buf, err_cap, reader.error.localizedDescription ?: @"Pembacaan audio 16 kHz gagal");
+            return 0;
+        }
+        return 1;
+    }
+}

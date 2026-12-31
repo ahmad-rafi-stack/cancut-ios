@@ -5,21 +5,14 @@ use crate::media::{Library, probe, run_stream, tool, video_filter};
 #[cfg(target_os = "ios")]
 use crate::media::{Library, probe};
 use crate::model::*;
-#[cfg(not(target_os = "ios"))]
 use anyhow::{Result, anyhow, bail};
-#[cfg(target_os = "ios")]
-use anyhow::{Result, bail};
-#[cfg(not(target_os = "ios"))]
 use sha2::{Digest, Sha256};
-#[cfg(not(target_os = "ios"))]
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "ios")]
-use std::path::Path;
 use std::sync::Arc;
 #[cfg(not(target_os = "ios"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 #[cfg(target_os = "ios")]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -41,7 +34,6 @@ impl Kind {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
 fn name(m: &Media, what: &str, range: (Ticks, Ticks), ext: &str) -> String {
     let h = Sha256::digest(format!("v2|{}|{}|{}|{what}|{range:?}", m.path, m.size, m.mtime));
     format!("{}.{ext}", h[..8].iter().map(|b| format!("{b:02x}")).collect::<String>())
@@ -49,15 +41,158 @@ fn name(m: &Media, what: &str, range: (Ticks, Ticks), ext: &str) -> String {
 fn titled(p: &Path, title: String) -> Result<Media> {
     Ok(Media { name: title, ..probe(p)? })
 }
-#[cfg(not(target_os = "ios"))]
 fn stem(m: &Media) -> &str {
     m.name.rsplit_once('.').map_or(&m.name, |x| x.0)
 }
 
 /// Olah rentang sumber satu klip. `progress` menerima 0..1.
 #[cfg(target_os = "ios")]
-pub fn make(_: &Arc<Library>, _: &Path, _: &Media, kind: Kind, _: (Ticks, Ticks), _: &AtomicBool, _: &(dyn Fn(f32) + Sync)) -> Result<Media> {
-    bail!("Fitur \"{}\" belum tersedia di iOS Tahap 1", kind.label())
+pub fn make(lib: &Arc<Library>, dir: &Path, m: &Media, kind: Kind, range: (Ticks, Ticks), cancel: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Result<Media> {
+    if matches!(kind, Kind::Smooth(_) | Kind::Deflicker) {
+        bail!("Fitur \"{}\" belum didukung di iOS", kind.label());
+    }
+    if !Path::new(&m.path).exists() {
+        bail!("File media hilang: {}", m.path);
+    }
+    std::fs::create_dir_all(dir)?;
+    let title = format!("{} ({})", stem(m), kind.label());
+    let video = m.kind == MediaKind::Video && !matches!(kind, Kind::Song(_));
+    let out = dir.join(name(m, &format!("{kind:?}"), range, if video { "mov" } else { "wav" }));
+    if out.exists() {
+        return titled(&out, title);
+    }
+    let tmp = dir.join(format!("kerja-{}", crate::store::new_id()));
+    std::fs::create_dir_all(&tmp)?;
+    struct Busy;
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            crate::sistem::busy(false);
+        }
+    }
+    crate::sistem::busy(true);
+    let _busy = Busy;
+    let r = build_ios(lib, &tmp, &out, m, kind, range, cancel, progress);
+    let _ = std::fs::remove_dir_all(&tmp);
+    r?;
+    titled(&out, title)
+}
+
+/// Implementasi Reverse (segmen mundur <=48 MB hemat RAM 3 GB) & Song di iOS tanpa FFmpeg.
+#[cfg(target_os = "ios")]
+#[allow(clippy::too_many_arguments)]
+fn build_ios(lib: &Arc<Library>, tmp: &Path, out: &Path, m: &Media, kind: Kind, (a, b): (Ticks, Ticks), cancel: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Result<()> {
+    use std::io::Write;
+    lib.clear_frame_cache();
+
+    let mut raw_audio: Option<PathBuf> = None;
+    if m.has_audio {
+        let asset = lib.asset(m);
+        lib.wait_ready(&asset, cancel)?;
+        let pcm = asset.pcm.read().unwrap().clone().ok_or_else(|| anyhow!("Audio {} belum siap", m.name))?;
+        let (s, e) = (a / TICKS_PER_SAMPLE, b / TICKS_PER_SAMPLE);
+        if let Kind::Song(mood) = kind {
+            let d: Vec<[f32; 2]> = (s..e).map(|i| pcm.get(i)).collect();
+            if d.len() > SAMPLE_RATE as usize * 300 {
+                bail!("Paling lama 5 menit untuk dijadikan lagu. Potong dulu klipnya.");
+            }
+            progress(0.2);
+            let v = crate::sound::song(&d, mood);
+            progress(0.9);
+            let f = tmp.join("suara.wav");
+            wav(&f, v.iter().copied(), v.len())?;
+            std::fs::rename(f, out)?;
+            progress(1.0);
+            return Ok(());
+        }
+        if m.kind != MediaKind::Video {
+            let f = tmp.join("suara.wav");
+            let it = (0..e.saturating_sub(s)).map(|i| pcm.get(e - 1 - i));
+            wav(&f, it, e.saturating_sub(s) as usize)?;
+            std::fs::rename(f, out)?;
+            progress(1.0);
+            return Ok(());
+        }
+        // Format masukan `IosWriter` adalah raw f32le 48 kHz stereo (tanpa header WAV).
+        let f = tmp.join("suara.f32");
+        let mut wr = std::io::BufWriter::with_capacity(1 << 18, std::fs::File::create(&f)?);
+        for i in 0..e.saturating_sub(s) {
+            if i % 8192 == 0 && cancel.load(Relaxed) {
+                bail!("Dibatalkan");
+            }
+            let v = pcm.get(e - 1 - i);
+            wr.write_all(&v[0].to_le_bytes())?;
+            wr.write_all(&v[1].to_le_bytes())?;
+        }
+        wr.flush()?;
+        raw_audio = Some(f);
+    }
+    if m.kind != MediaKind::Video {
+        bail!("Klip ini tidak punya suara");
+    }
+
+    let even = |v: u32| (v & !1).max(2);
+    let (w, h) = (even(m.width), even(m.height));
+    let out_fps = m.fps.clamp(1.0, 60.0).round().clamp(1.0, 60.0) as u32;
+    let dur_secs = secs(b - a).max(1.0 / out_fps as f64);
+    let total_frames = (dur_secs * out_fps as f64).round().max(1.0) as u64;
+    let frame_bytes = (w as usize) * (h as usize) * 3 / 2;
+    // Batasi penyangga segmen <= ~48 MB (mis. 15 frame @ 1080p, 34 frame @ 720p) agar aman di RAM 3 GB.
+    let seg_frames = (48_000_000 / frame_bytes.max(1)).clamp(8, 60) as u64;
+    let num_segs = total_frames.div_ceil(seg_frames);
+    let video_kbps = ((w as u64 * h as u64 * out_fps as u64 / 3500).clamp(4000, 18000)) as u32;
+
+    let part = tmp.join(out.file_name().unwrap());
+    let audio_path = raw_audio.as_deref().unwrap_or(Path::new(""));
+    let mut writer = crate::export_ios::IosWriter::open(&part, audio_path, true, w, h, out_fps, video_kbps, 192, false)?;
+
+    let mut pool: Vec<Vec<u8>> = (0..seg_frames as usize).map(|_| vec![0u8; frame_bytes]).collect();
+    let mut out_idx = 0u64;
+
+    for seg in (0..num_segs).rev() {
+        if cancel.load(Relaxed) {
+            let _ = writer.finish(true);
+            bail!("Dibatalkan");
+        }
+        let k0 = seg * seg_frames;
+        let k1 = ((seg + 1) * seg_frames).min(total_frames);
+        let want = (k1 - k0) as usize;
+        let seg_start = secs(a) + (k0 as f64) / (out_fps as f64);
+        let seg_dur = (want as f64) / (out_fps as f64) + (0.5 / out_fps as f64);
+
+        let mut dec = crate::export_ios::IosDecoder::open_range(Path::new(&m.path), seg_start, seg_dur, w, h, out_fps as f64)?;
+        let mut got = 0usize;
+        while got < want {
+            if cancel.load(Relaxed) {
+                drop(dec);
+                let _ = writer.finish(true);
+                bail!("Dibatalkan");
+            }
+            match dec.next_raw(&mut pool[got])? {
+                Some(_) => got += 1,
+                None => break,
+            }
+        }
+        // Tutup decoder segmen segera untuk membebaskan permukaan VideoToolbox sebelum menulis.
+        drop(dec);
+
+        for j in (0..got).rev() {
+            if cancel.load(Relaxed) {
+                let _ = writer.finish(true);
+                bail!("Dibatalkan");
+            }
+            writer.video(out_idx, &pool[j], cancel)?;
+            out_idx += 1;
+            progress((out_idx as f32 / total_frames as f32).min(1.0) * 0.95);
+        }
+    }
+    if out_idx == 0 {
+        let _ = writer.finish(true);
+        bail!("Tidak ada frame video yang bisa dibalik");
+    }
+    writer.finish(false)?;
+    std::fs::rename(&part, out)?;
+    progress(1.0);
+    Ok(())
 }
 
 /// Olah rentang sumber satu klip. `progress` menerima 0..1.
@@ -209,8 +344,17 @@ pub fn sound(dir: &Path, id: &str, title: &str, make: impl FnOnce() -> Vec<[f32;
 
 /// Simpan satu frame asli sebagai gambar untuk "gambar diam".
 #[cfg(target_os = "ios")]
-pub fn freeze(_: &Path, _: &Media, _: Ticks) -> Result<Media> {
-    bail!("Gambar diam belum tersedia di iOS Tahap 1")
+pub fn freeze(dir: &Path, m: &Media, at: Ticks) -> Result<Media> {
+    std::fs::create_dir_all(dir)?;
+    let title = format!("{} (gambar diam)", stem(m));
+    let out: PathBuf = dir.join(name(m, "diam", (at, at), "png"));
+    if !out.exists() {
+        let fps = m.fps.clamp(1.0, 240.0);
+        let i = ((secs(at) * fps + 1e-3).floor()).min((secs(m.duration) * fps - 1.0).max(0.0));
+        let at_secs = (i / fps).max(0.0);
+        crate::media_ios::freeze_frame(Path::new(&m.path), at_secs, &out)?;
+    }
+    titled(&out, title)
 }
 
 /// Simpan satu frame asli sebagai gambar untuk "gambar diam".

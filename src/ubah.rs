@@ -1,22 +1,16 @@
 //! Ubah format dan perkecil file tanpa membuka proyek. File asli hanya dibaca.
-#[cfg(not(target_os = "ios"))]
 use crate::export::{Progress, free_bytes, human};
-#[cfg(target_os = "ios")]
-use crate::export::Progress;
 #[cfg(not(target_os = "ios"))]
 use crate::media::{probe, spawn, tail, tool, video_filter};
-#[cfg(not(target_os = "ios"))]
-use crate::model::*;
-#[cfg(not(target_os = "ios"))]
-use anyhow::{Context, Result, bail};
 #[cfg(target_os = "ios")]
-use anyhow::{Result, bail};
+use crate::media::probe;
+use crate::model::*;
+use anyhow::{Context, Result, bail};
 #[cfg(not(target_os = "ios"))]
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "ios"))]
 use std::process::Command;
-#[cfg(not(target_os = "ios"))]
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Bentuk hasil: akhiran file, nama, dan apakah berisi gambar.
@@ -83,10 +77,10 @@ impl Format {
     }
 }
 
-/// Format yang benar-benar bisa dibuat FFmpeg di perangkat ini.
+/// Format yang benar-benar bisa dibuat di perangkat ini (`MP4 H.264` pertama sebagai default iOS).
 pub fn usable() -> &'static [Format] {
     #[cfg(target_os = "ios")]
-    return &[];
+    return &[Format::Mp4, Format::Mp4Hevc, Format::Mov, Format::M4a, Format::Wav];
     #[cfg(not(target_os = "ios"))]
     {
         static V: std::sync::LazyLock<Vec<Format>> = std::sync::LazyLock::new(|| {
@@ -133,7 +127,6 @@ pub fn target(input: &Path, dir: &Path, f: Format) -> PathBuf {
 }
 
 /// Sisi pendek yang masih enak dilihat pada laju data ini.
-#[cfg(not(target_os = "ios"))]
 fn fit_short(m: &Media, kbps: f64) -> u32 {
     let own = m.width.min(m.height);
     let fps = m.fps.clamp(1.0, 60.0);
@@ -143,12 +136,6 @@ fn fit_short(m: &Media, kbps: f64) -> u32 {
     [2160, 1440, 1080, 720, 540, 480, 360, 240, 144].into_iter().find(|s| *s <= own && *s as f64 <= best * 1.05).unwrap_or(own.min(144))
 }
 
-#[cfg(target_os = "ios")]
-pub fn convert(_: &Path, _: &Path, _: &Job, _: &Progress) -> Result<PathBuf> {
-    bail!("Ubah format / perkecil video belum tersedia di iOS Tahap 1")
-}
-
-#[cfg(not(target_os = "ios"))]
 pub fn convert(input: &Path, out: &Path, j: &Job, pr: &Progress) -> Result<PathBuf> {
     let m = probe(input)?;
     if m.kind == MediaKind::Image {
@@ -156,7 +143,7 @@ pub fn convert(input: &Path, out: &Path, j: &Job, pr: &Progress) -> Result<PathB
     }
     let f = j.format;
     if f.picture() && m.kind != MediaKind::Video {
-        bail!("File ini hanya berisi suara. Pilih MP3, AAC, WAV, atau FLAC.");
+        bail!("File ini hanya berisi suara. Pilih AAC (M4A) atau WAV.");
     }
     if !f.picture() && !m.has_audio {
         bail!("File ini tidak punya suara");
@@ -182,12 +169,11 @@ pub fn convert(input: &Path, out: &Path, j: &Job, pr: &Progress) -> Result<PathB
     Ok(out.to_path_buf())
 }
 
-#[cfg(not(target_os = "ios"))]
 fn attempts(input: &Path, m: &Media, part: &Path, log: &Path, j: &Job, pr: &Progress) -> Result<()> {
     let sec = secs(m.duration).max(0.1);
     let Some(limit) = j.limit else { return once(input, m, part, log, j, None, pr) };
     if matches!(j.format, Format::Wav | Format::Flac | Format::Gif) {
-        bail!("Batas ukuran hanya untuk format yang dimampatkan, misalnya MP4 atau MP3");
+        bail!("Batas ukuran hanya untuk format yang dimampatkan, misalnya MP4 atau AAC (M4A)");
     }
     let mut goal = limit as f64 * 0.965;
     for _ in 0..4 {
@@ -201,9 +187,98 @@ fn attempts(input: &Path, m: &Media, part: &Path, log: &Path, j: &Job, pr: &Prog
             return Ok(());
         }
         // Masih lewat sedikit: turunkan sesuai kelebihannya.
-        goal *= limit as f64 / got as f64 * 0.97;
+        goal *= limit as f64 / got as f64 * 0.95;
     }
     bail!("File ini tidak bisa dibuat sekecil {}", human(limit))
+}
+
+/// Konversi hardware iOS (VideoToolbox H.264/HEVC + AAC M4A + WAV) tanpa FFmpeg.
+#[cfg(target_os = "ios")]
+fn once(input: &Path, m: &Media, part: &Path, _log: &Path, j: &Job, total: Option<f64>, pr: &Progress) -> Result<()> {
+    let f = j.format;
+    if !f.picture() {
+        pr.total.store(1000, Relaxed);
+        pr.done.store(0, Relaxed);
+        return match f {
+            Format::Wav => {
+                crate::media_ios::extract_audio_wav(input, part, &pr.cancel)?;
+                pr.done.store(1000, Relaxed);
+                Ok(())
+            }
+            Format::M4a => {
+                let tmp_f32 = part.with_extension("tmp.f32");
+                crate::media_ios::extract_audio_f32(input, &tmp_f32, &pr.cancel)?;
+                pr.done.store(450, Relaxed);
+                let kbps = total.map_or(192, |t| (t * 0.96).clamp(32.0, 320.0) as u32);
+                let r = crate::export_ios::write_m4a(&tmp_f32, part, kbps, &pr.cancel);
+                let _ = std::fs::remove_file(&tmp_f32);
+                r?;
+                pr.done.store(1000, Relaxed);
+                Ok(())
+            }
+            _ => bail!("Format {} belum didukung di iOS", f.label()),
+        };
+    }
+    if !matches!(f, Format::Mp4 | Format::Mp4Hevc | Format::Mov) {
+        bail!("Format {} belum didukung di iOS", f.label());
+    }
+
+    let sound = if !m.has_audio { 0.0 } else { total.map_or(192.0, |t| (t * 0.12).clamp(32.0, 160.0)) };
+    let video = total.map(|t| (t - sound).max(64.0));
+    let short = m.width.min(m.height);
+    let mut s = j.short.unwrap_or(short).min(short);
+    if let Some(v) = video {
+        s = s.min(fit_short(m, v));
+    }
+    let even = |v: u32| (((v as f64 * s as f64 / short.max(1) as f64 / 2.0).round() as u32) * 2).max(2);
+    let (w, h) = (even(m.width), even(m.height));
+    let fps = (if s <= 360 && video.is_some() { m.fps.clamp(1.0, 30.0) } else { m.fps.clamp(1.0, 60.0) }).round().clamp(1.0, 60.0) as u32;
+    let is_hevc = f == Format::Mp4Hevc;
+    let video_kbps = match video {
+        Some(v) => (v as u32).clamp(64, 30_000),
+        None => {
+            let div = if is_hevc { 9500 } else { 6200 };
+            ((w as u64 * h as u64 * fps as u64 / div).clamp(1200, 14_000)) as u32
+        }
+    };
+    let est_frames = (secs(m.duration) * fps as f64).round().max(1.0) as u64;
+    pr.total.store(est_frames, Relaxed);
+    pr.done.store(0, Relaxed);
+
+    let tmp_audio = part.with_extension("tmp.f32");
+    if m.has_audio {
+        crate::media_ios::extract_audio_f32(input, &tmp_audio, &pr.cancel)?;
+    }
+    let audio_path = if m.has_audio { tmp_audio.as_path() } else { Path::new("") };
+
+    let res = (|| -> Result<()> {
+        let mut dec = crate::export_ios::IosDecoder::open_range(input, 0.0, 0.0, w, h, fps as f64)?;
+        let mut writer = crate::export_ios::IosWriter::open(part, audio_path, f == Format::Mov, w, h, fps, video_kbps, sound as u32, is_hevc)?;
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 3 / 2];
+        let mut idx = 0u64;
+        while let Some(_) = dec.next_raw(&mut buf)? {
+            if pr.cancel.load(Relaxed) {
+                drop(dec);
+                let _ = writer.finish(true);
+                bail!("Dibatalkan");
+            }
+            writer.video(idx, &buf, &pr.cancel)?;
+            idx += 1;
+            pr.done.store(idx.min(est_frames), Relaxed);
+        }
+        drop(dec);
+        if idx == 0 {
+            let _ = writer.finish(true);
+            bail!("Video tidak memiliki frame yang bisa diubah");
+        }
+        writer.finish(false)?;
+        pr.done.store(est_frames, Relaxed);
+        Ok(())
+    })();
+    if m.has_audio {
+        let _ = std::fs::remove_file(&tmp_audio);
+    }
+    res
 }
 
 /// Satu kali pengodean; `total` = laju data semuanya (kbps).
