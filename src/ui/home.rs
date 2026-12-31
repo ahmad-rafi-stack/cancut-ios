@@ -61,18 +61,26 @@ fn make_cover(p: &Project, lib: &Arc<crate::media::Library>, out: &Path) -> anyh
 /// Sampul cepat untuk proyek yang belum pernah dibuka di sini: satu gambar dari video pertamanya,
 /// tanpa menyiapkan pratinjau seluruh medianya.
 fn quick_cover(p: &Project, out: &Path) -> anyhow::Result<()> {
+    let at = (TPS / 2).min(p.duration() - 1);
+    let (path, t, is_img) = crate::scene::evaluate(p, at, None)
+        .into_iter()
+        .find_map(|l| if let crate::scene::Source::Media { media, time } = l.source { let img = media.kind == crate::model::MediaKind::Image; Some((media.path.clone(), if img { 0 } else { time }, img)) } else { None })
+        .ok_or_else(|| anyhow::anyhow!("Tidak ada gambar"))?;
     #[cfg(target_os = "ios")]
     {
-        let _ = (p, out);
-        anyhow::bail!("Sampul cepat iOS akan diaktifkan di Tahap 1B");
+        if is_img {
+            let f = crate::media_ios::load_image(Path::new(&path), 400)?;
+            let i = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(f.w, f.h, f.data).ok_or_else(|| anyhow::anyhow!("Gambar kosong"))?).into_rgb8();
+            let mut jpg = vec![];
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 82).encode_image(&i)?;
+            std::fs::create_dir_all(out.parent().unwrap())?;
+            return store::write_atomic(out, &jpg);
+        }
+        return crate::media_ios::quick_cover(Path::new(&path), crate::model::secs(t), out);
     }
     #[cfg(not(target_os = "ios"))]
     {
-    let at = (TPS / 2).min(p.duration() - 1);
-    let (path, t) = crate::scene::evaluate(p, at, None)
-        .into_iter()
-        .find_map(|l| if let crate::scene::Source::Media { media, time } = l.source { Some((media.path.clone(), if media.kind == crate::model::MediaKind::Image { 0 } else { time })) } else { None })
-        .ok_or_else(|| anyhow::anyhow!("Tidak ada gambar"))?;
+    let _ = is_img;
     std::fs::create_dir_all(out.parent().unwrap())?;
     let tmp = out.with_extension("sementara.jpg");
     let s = crate::media::tool("ffmpeg")?.args(["-v", "error", "-y", "-ss", &format!("{:.3}", crate::model::secs(t)), "-i"]).arg(&path).args(["-frames:v", "1", "-vf", "scale=400:400:force_original_aspect_ratio=decrease", "-q:v", "4"]).arg(&tmp).output()?;
@@ -208,7 +216,9 @@ impl App {
         let (lib, tx, out) = (self.lib.clone(), self.tx.clone(), cover_path(&self.data, &p.id));
         std::thread::spawn(move || {
             // Tanpa sampul, kartunya memakai ikon; itu bukan galat bagi pengguna.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if full { make_cover(&p, &lib, &out) } else { quick_cover(&p, &out) }));
+            // Di iOS (RAM 3 GB), pakai quick_cover (AVAssetImageGenerator) agar tidak membuat GPU device kedua.
+            let use_full = full && !cfg!(target_os = "ios");
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if use_full { make_cover(&p, &lib, &out) } else { quick_cover(&p, &out) }));
             let _ = tx.send(Msg::Cover(true));
             lib.ping();
         });

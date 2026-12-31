@@ -13,6 +13,8 @@ pub mod llm;
 pub mod look;
 pub mod matte;
 pub mod media;
+#[cfg(target_os = "ios")]
+pub mod media_ios;
 pub mod model;
 pub mod musik;
 pub mod pustaka;

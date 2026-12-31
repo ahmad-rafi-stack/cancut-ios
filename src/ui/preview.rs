@@ -182,7 +182,7 @@ impl Preview {
                     let i = r.index(*time);
                     let (f, exact) = lib.frame(r, i);
                     if playing {
-                        lib.prefetch(r, i + 1..i + 14);
+                        lib.prefetch(r, i + 1..i + if cfg!(target_os = "ios") { 6 } else { 14 });
                     }
                     *waiting |= !exact;
                     matte = l.needs_matte().then(|| a.matte.read().unwrap().clone()).flatten().and_then(|m| {

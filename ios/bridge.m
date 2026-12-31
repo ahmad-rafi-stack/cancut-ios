@@ -20,7 +20,8 @@ static void run_main(dispatch_block_t block) {
     }
 }
 
-static UIWindow *active_window(void) {
+// Mengekspos helper window/VC ke ios/media.m (PHPicker & AVFoundation).
+UIWindow *cancut_ios_active_window(void) {
     UIApplication *app = [UIApplication sharedApplication];
     if (!app) {
         return nil;
@@ -43,8 +44,8 @@ static UIWindow *active_window(void) {
     return fallback;
 }
 
-static UIViewController *top_view_controller(void) {
-    UIWindow *w = active_window();
+UIViewController *cancut_ios_top_vc(void) {
+    UIWindow *w = cancut_ios_active_window();
     UIViewController *vc = w.rootViewController;
     while (vc.presentedViewController) {
         vc = vc.presentedViewController;
@@ -54,7 +55,7 @@ static UIViewController *top_view_controller(void) {
 
 static void send_edges(CGFloat kbHeight) {
     g_kb_height = kbHeight;
-    UIWindow *w = active_window();
+    UIWindow *w = cancut_ios_active_window();
     if (!w) {
         return;
     }
@@ -75,9 +76,13 @@ static void send_edges(CGFloat kbHeight) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.hidden = YES;
+        // Jangan pakai hidden = YES agar keyboard pihak ketiga (Gboard) tetap menampilkan inputAccessoryView.
+        self.hidden = NO;
+        self.alpha = 0.01;
+        self.backgroundColor = [UIColor clearColor];
         self.userInteractionEnabled = NO;
-        UIToolbar *tb = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
+        UIToolbar *tb = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width, 44)];
+        tb.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
         UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithTitle:@"Selesai" style:UIBarButtonItemStyleDone target:self action:@selector(dismissKeyboard)];
         tb.items = @[ flex, done ];
@@ -89,6 +94,11 @@ static void send_edges(CGFloat kbHeight) {
 
 - (void)dismissKeyboard {
     [self resignFirstResponder];
+    UIWindow *w = cancut_ios_active_window();
+    if (w) {
+        [w endEditing:YES];
+    }
+    cancut_ios_kabar("tutup-papan", "");
 }
 
 - (UIView *)inputAccessoryView {
@@ -103,12 +113,24 @@ static void send_edges(CGFloat kbHeight) {
     return YES;
 }
 
+- (UIReturnKeyType)returnKeyType {
+    return UIReturnKeyDone;
+}
+
 - (void)insertText:(NSString *)text {
     if (!text || text.length == 0) {
         return;
     }
     if ([text isEqualToString:@"\n"]) {
         cancut_ios_kabar("masuk", "");
+        // Tutup keyboard secara paksa (penting untuk Gboard) setelah event Enter dikirim ke egui.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            [self resignFirstResponder];
+            UIWindow *w = cancut_ios_active_window();
+            if (w) {
+                [w endEditing:YES];
+            }
+        });
     } else {
         cancut_ios_kabar("ketik", text.UTF8String);
     }
@@ -127,7 +149,7 @@ static void send_edges(CGFloat kbHeight) {
 static CanCutKeySink *g_sink = nil;
 
 static CanCutKeySink *ensure_sink(void) {
-    UIViewController *vc = top_view_controller();
+    UIViewController *vc = cancut_ios_top_vc();
     if (!vc || !vc.view) {
         return nil;
     }
@@ -156,7 +178,7 @@ static CanCutKeySink *ensure_sink(void) {
 - (void)onKeyboardChange:(NSNotification *)note {
     NSDictionary *info = note.userInfo;
     CGRect endFrame = [info[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    UIWindow *w = active_window();
+    UIWindow *w = cancut_ios_active_window();
     if (!w) {
         return;
     }
@@ -168,6 +190,8 @@ static CanCutKeySink *ensure_sink(void) {
 - (void)onKeyboardHide:(NSNotification *)note {
     (void)note;
     send_edges(0.0);
+    // Lepaskan fokus teks egui supaya keyboard (terutama Gboard) tidak muncul ulang.
+    cancut_ios_kabar("tutup-papan", "");
 }
 
 - (void)onLayoutSignal:(NSNotification *)note {
@@ -233,20 +257,13 @@ size_t cancut_ios_dirs(char *buf, size_t cap) {
     }
 }
 
-void cancut_ios_pick(const char *kind, int many) {
-    (void)kind;
-    (void)many;
-    // Tahap 1B akan membuka PHPickerViewController di sini.
-    cancut_ios_kabar("gagal", "Impor galeri (PHPicker) akan diaktifkan di Tahap 1B.");
-}
-
 void cancut_ios_share(const char *path) {
     if (!path || path[0] == '\0') {
         return;
     }
     NSString *p = [NSString stringWithUTF8String:path];
     run_main(^{
-        UIViewController *vc = top_view_controller();
+        UIViewController *vc = cancut_ios_top_vc();
         if (!vc) {
             return;
         }
@@ -280,8 +297,15 @@ void cancut_ios_keyboard(int show) {
             if (sink && !sink.isFirstResponder) {
                 [sink becomeFirstResponder];
             }
-        } else if (g_sink && g_sink.isFirstResponder) {
-            [g_sink resignFirstResponder];
+        } else {
+            if (g_sink && g_sink.isFirstResponder) {
+                [g_sink resignFirstResponder];
+            }
+            // Paksa tutup semua keyboard (termasuk Gboard) pada window aktif.
+            UIWindow *w = cancut_ios_active_window();
+            if (w) {
+                [w endEditing:YES];
+            }
         }
     });
 }
@@ -305,7 +329,7 @@ void cancut_ios_busy(int on) {
 void cancut_ios_light_bars(int light) {
     (void)light;
     run_main(^{
-        UIViewController *vc = top_view_controller();
+        UIViewController *vc = cancut_ios_top_vc();
         if (vc) {
             [vc setNeedsStatusBarAppearanceUpdate];
         }
@@ -317,7 +341,7 @@ void cancut_ios_fullscreen(int on, int wide) {
     (void)on;
     (void)wide;
     run_main(^{
-        UIViewController *vc = top_view_controller();
+        UIViewController *vc = cancut_ios_top_vc();
         if (vc) {
             [vc setNeedsStatusBarAppearanceUpdate];
         }
@@ -334,7 +358,7 @@ void cancut_ios_log(const char *text) {
 void cancut_ios_alert(const char *text) {
     NSString *msg = text ? [NSString stringWithUTF8String:text] : @"Terjadi galat.";
     run_main(^{
-        UIViewController *vc = top_view_controller();
+        UIViewController *vc = cancut_ios_top_vc();
         if (!vc) {
             return;
         }

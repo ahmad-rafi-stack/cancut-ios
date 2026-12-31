@@ -236,6 +236,7 @@ pub fn fullscreen(on: bool, wide: bool) {
 #[derive(Default)]
 pub struct Keyboard {
     shown: bool,
+    dismissed: Option<egui::Id>,
     edges: Option<[f32; 4]>,
 }
 impl Keyboard {
@@ -243,7 +244,7 @@ impl Keyboard {
     pub fn feed(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let events: Vec<(String, String)> = {
             let mut k = KABAR.lock().unwrap();
-            let (a, b) = std::mem::take(&mut *k).into_iter().partition(|x| matches!(x.0.as_str(), "ketik" | "hapus" | "masuk" | "tepi"));
+            let (a, b) = std::mem::take(&mut *k).into_iter().partition(|x| matches!(x.0.as_str(), "ketik" | "hapus" | "masuk" | "tepi" | "tutup-papan"));
             *k = b;
             a
         };
@@ -253,6 +254,14 @@ impl Keyboard {
                 "ketik" => raw.events.push(egui::Event::Text(s)),
                 "hapus" => (0..s.parse().unwrap_or(1)).for_each(|_| raw.events.extend(key(egui::Key::Backspace))),
                 "masuk" => raw.events.extend(key(egui::Key::Enter)),
+                "tutup-papan" => {
+                    self.shown = false;
+                    let focused = ctx.memory(|m| m.focused());
+                    self.dismissed = focused;
+                    if let Some(id) = focused {
+                        ctx.memory_mut(|m| m.surrender_focus(id));
+                    }
+                }
                 _ => {
                     let v: Vec<f32> = s.split(',').filter_map(|v| v.parse().ok()).collect();
                     if let Ok(v) = <[f32; 4]>::try_from(v) {
@@ -271,15 +280,29 @@ impl Keyboard {
                 bottom: base.bottom.max(b),
             }));
         }
-        let _ = ctx;
     }
-    /// Tampilkan papan ketik iOS selama ada kolom teks egui yang aktif.
+    /// Tampilkan papan ketik iOS selama ada kolom teks egui yang aktif, dan tutup segera saat fokus hilang.
     pub fn follow(&mut self, ctx: &egui::Context) {
         let want = ctx.egui_wants_keyboard_input();
-        let touched = ctx.input(|i| i.pointer.any_released());
-        if want != self.shown || (want && touched) {
-            unsafe { cancut_ios_keyboard(want as c_int) };
-            self.shown = want;
+        let focused = ctx.memory(|m| m.focused());
+        if !want {
+            self.dismissed = None;
+            if self.shown {
+                unsafe { cancut_ios_keyboard(0) };
+                self.shown = false;
+            }
+        } else {
+            let tapped_in_focus = ctx.input(|i| i.pointer.any_released())
+                && focused
+                    .and_then(|id| ctx.read_response(id))
+                    .is_some_and(|r| ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| r.rect.contains(p)));
+            if tapped_in_focus {
+                self.dismissed = None;
+            }
+            if (!self.shown && self.dismissed != focused) || (tapped_in_focus && !self.shown) {
+                unsafe { cancut_ios_keyboard(1) };
+                self.shown = true;
+            }
         }
         for c in ctx.output(|o| o.commands.clone()) {
             if let egui::OutputCommand::CopyText(t) = c {

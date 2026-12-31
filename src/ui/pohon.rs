@@ -9,7 +9,8 @@ pub(crate) const W: u32 = 256;
 pub(crate) const H: u32 = 144;
 /// Satu putaran 4 detik.
 pub(crate) const LOOP: f64 = 4.0;
-const N: usize = 48;
+/// Di iOS (RAM 3 GB), cukup 1 frame statis agar hemat ~16 MB RAM dan startup cepat.
+const N: usize = if cfg!(target_os = "ios") { 1 } else { 48 };
 
 type Rgb = [f32; 3];
 struct Scene {

@@ -156,6 +156,7 @@ def main():
         "-Wl,-dead_strip",
         ROOT / "ios/main.m",
         ROOT / "ios/bridge.m",
+        ROOT / "ios/media.m",
         lib_a,
         "-lc++",
         "-lz",
