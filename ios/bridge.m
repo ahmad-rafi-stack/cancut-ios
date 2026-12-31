@@ -2,8 +2,11 @@
 // Tahap 1A: sandbox paths, safe area + keyboard virtual, clipboard, share sheet,
 // AVAudioSession, idle timer, memory warning, dan log/alert.
 #import <AVFoundation/AVFoundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
 #import <UIKit/UIKit.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern void cancut_ios_kabar(const char *jenis, const char *isi);
@@ -455,4 +458,176 @@ void cancut_ios_alert(const char *text) {
         [ac addAction:[UIAlertAction actionWithTitle:@"Tutup" style:UIAlertActionStyleDefault handler:nil]];
         [vc presentViewController:ac animated:YES completion:nil];
     });
+}
+
+// ---------- Penyimpanan Rahasia (Keychain + Fallback Brankas Privat TrollStore) ----------
+
+static NSString *const kCanCutKeychainService = @"id.cancut.app";
+
+static void write_secret_err(char *buf, size_t cap, NSString *msg) {
+    if (!buf || cap == 0) {
+        return;
+    }
+    const char *s = msg ? msg.UTF8String : "Gagal mengakses brankas sistem";
+    size_t n = strlen(s);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+}
+
+static NSString *secret_vault_path(NSString *name) {
+    NSData *raw = [name dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(raw.bytes, (CC_LONG)raw.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    // Simpan di Library/Application Support (BUKAN Documents/) agar tidak pernah tampil di aplikasi Files.
+    NSString *appSup = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    if (!appSup || appSup.length == 0) {
+        appSup = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+    }
+    NSString *dir = [[appSup stringByAppendingPathComponent:@"CanCut"] stringByAppendingPathComponent:@"vault"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = @{ NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication };
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:attrs error:nil];
+    NSURL *dirURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+    [dirURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    return [dir stringByAppendingPathComponent:[hex stringByAppendingString:@".dat"]];
+}
+
+void cancut_ios_free(void *ptr) {
+    free(ptr);
+}
+
+/// Simpan rahasia ke iOS Keychain; jika ad-hoc/TrollStore mengembalikan -34018 (errSecMissingEntitlement)
+/// atau galat Keychain lain, otomatis fallback ke brankas privat terenkripsi (FileProtection + no-backup).
+/// Return: 1 = tersimpan di Keychain, 2 = tersimpan di fallback brankas privat, 0 = gagal.
+int cancut_ios_secret_save(const char *name, const char *value, char *err_buf, size_t err_cap) {
+    @autoreleasepool {
+        NSString *key = ns_from_cstr(name);
+        if (!key || !value) {
+            write_secret_err(err_buf, err_cap, @"Nama atau nilai rahasia kosong");
+            return 0;
+        }
+        NSData *data = [NSData dataWithBytes:value length:strlen(value)];
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kCanCutKeychainService,
+            (__bridge id)kSecAttrAccount: key,
+        };
+        NSDictionary *addItem = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kCanCutKeychainService,
+            (__bridge id)kSecAttrAccount: key,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            (__bridge id)kSecValueData: data,
+        };
+        OSStatus st = SecItemAdd((__bridge CFDictionaryRef)addItem, NULL);
+        if (st == errSecDuplicateItem) {
+            NSDictionary *update = @{
+                (__bridge id)kSecValueData: data,
+                (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            };
+            st = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)update);
+        }
+        NSString *vaultPath = secret_vault_path(key);
+        if (st == errSecSuccess) {
+            // Hapus salinan fallback lama bila Keychain sukses agar tidak ada duplikat.
+            [[NSFileManager defaultManager] removeItemAtPath:vaultPath error:nil];
+            return 1;
+        }
+        // Fallback aman untuk binary ad-hoc (mis. TrollStore -34018 errSecMissingEntitlement).
+        NSError *werr = nil;
+        NSDataWritingOptions opts = NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication;
+        if (![data writeToFile:vaultPath options:opts error:&werr]) {
+            NSString *msg = [NSString stringWithFormat:@"Keychain gagal (%d) dan brankas lokal gagal: %@", (int)st, werr.localizedDescription ?: @"tidak diketahui"];
+            write_secret_err(err_buf, err_cap, msg);
+            return 0;
+        }
+        NSURL *fileURL = [NSURL fileURLWithPath:vaultPath];
+        [fileURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+        // Tulis kode status Keychain di err_buf untuk dicatat sekali ke crash.log oleh Rust.
+        write_secret_err(err_buf, err_cap, [NSString stringWithFormat:@"%d", (int)st]);
+        return 2;
+    }
+}
+
+/// Baca rahasia dari Keychain, lalu cek fallback brankas privat bila tidak ditemukan atau Keychain -34018.
+/// Return: 1 = ditemukan (*out_val harus dibebaskan dengan cancut_ios_free), 0 = tidak ada.
+int cancut_ios_secret_load(const char *name, char **out_val) {
+    if (out_val) {
+        *out_val = NULL;
+    }
+    @autoreleasepool {
+        NSString *key = ns_from_cstr(name);
+        if (!key || !out_val) {
+            return 0;
+        }
+        NSData *found = nil;
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kCanCutKeychainService,
+            (__bridge id)kSecAttrAccount: key,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        };
+        CFTypeRef result = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (st == errSecSuccess && result && CFGetTypeID(result) == CFDataGetTypeID()) {
+            found = CFBridgingRelease(result);
+        } else {
+            if (result) {
+                CFRelease(result);
+            }
+            NSString *vaultPath = secret_vault_path(key);
+            if ([[NSFileManager defaultManager] fileExistsAtPath:vaultPath]) {
+                found = [NSData dataWithContentsOfFile:vaultPath];
+            }
+        }
+        if (!found) {
+            return 0;
+        }
+        size_t len = (size_t)found.length;
+        char *buf = (char *)malloc(len + 1);
+        if (!buf) {
+            return 0;
+        }
+        if (len > 0) {
+            memcpy(buf, found.bytes, len);
+        }
+        buf[len] = '\0';
+        *out_val = buf;
+        return 1;
+    }
+}
+
+/// Hapus rahasia dari Keychain maupun fallback brankas privat.
+int cancut_ios_secret_delete(const char *name, char *err_buf, size_t err_cap) {
+    @autoreleasepool {
+        NSString *key = ns_from_cstr(name);
+        if (!key) {
+            return 1;
+        }
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kCanCutKeychainService,
+            (__bridge id)kSecAttrAccount: key,
+        };
+        OSStatus st = SecItemDelete((__bridge CFDictionaryRef)query);
+        (void)st;
+        NSString *vaultPath = secret_vault_path(key);
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:vaultPath]) {
+            NSError *rerr = nil;
+            if (![fm removeItemAtPath:vaultPath error:&rerr]) {
+                write_secret_err(err_buf, err_cap, rerr.localizedDescription ?: @"Gagal menghapus brankas lokal");
+                return 0;
+            }
+        }
+        return 1;
+    }
 }

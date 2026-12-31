@@ -2,7 +2,7 @@
 use super::{News, VoiceInfo};
 use anyhow::{Result, bail};
 use eframe::egui;
-use std::ffi::{CStr, CString, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,10 @@ unsafe extern "C" {
     fn cancut_ios_log(text: *const c_char);
     fn cancut_ios_alert(text: *const c_char);
     fn cancut_ios_save_to_photos(path: *const c_char, is_video: c_int, err_buf: *mut c_char, err_cap: usize) -> c_int;
+    fn cancut_ios_free(ptr: *mut c_void);
+    fn cancut_ios_secret_save(name: *const c_char, value: *const c_char, err_buf: *mut c_char, err_cap: usize) -> c_int;
+    fn cancut_ios_secret_load(name: *const c_char, out_val: *mut *mut c_char) -> c_int;
+    fn cancut_ios_secret_delete(name: *const c_char, err_buf: *mut c_char, err_cap: usize) -> c_int;
 }
 
 static KABAR: Mutex<Vec<(String, String)>> = Mutex::new(vec![]);
@@ -198,7 +202,15 @@ pub fn font(name: &str) -> &str {
 
 /// `None`: hasilnya menyusul sebagai `News::Picked`.
 pub fn pick(_: &str, _: &str, ext: &[&str], many: bool) -> Option<Vec<PathBuf>> {
-    let kind = if ext.contains(&"mp4") { "media" } else if ext.contains(&"png") { "foto" } else { "file" };
+    let kind = if ext.contains(&"mp4") {
+        "media"
+    } else if ext.contains(&"png") {
+        "foto"
+    } else if ext.contains(&"json") {
+        "json"
+    } else {
+        "file"
+    };
     let k = cstr(kind);
     unsafe { cancut_ios_pick(k.as_ptr(), many as c_int) };
     None
@@ -262,6 +274,11 @@ pub fn browse(url: &str) -> Result<()> {
     } else {
         bail!("Browser tidak bisa dibuka")
     }
+}
+/// Salin teks langsung ke `UIPasteboard` (dipakai sebelum `browse` agar kode login pasti sudah tersalin).
+pub fn copy_text(text: &str) {
+    let s = cstr(text);
+    unsafe { cancut_ios_copy(s.as_ptr()) };
 }
 pub fn news() -> Vec<News> {
     let mut k = KABAR.lock().unwrap_or_else(|e| e.into_inner());
@@ -384,15 +401,45 @@ impl Keyboard {
     }
 }
 
-// ---------- Rahasia, Suara, Pembaruan (stub Tahap 1) ----------
+// ---------- Rahasia (Keychain + Fallback Brankas Privat), Suara, Pembaruan ----------
 
-pub fn secret_save(_: &str, _: &str) -> Result<()> {
-    bail!("Penyimpanan kunci belum aktif di iOS Tahap 1")
+pub fn secret_save(name: &str, value: &str) -> Result<()> {
+    static LOGGED_FALLBACK: AtomicBool = AtomicBool::new(false);
+    let (cn, cv) = (cstr(name), cstr(value));
+    let mut err = [0u8; 512];
+    let rc = unsafe { cancut_ios_secret_save(cn.as_ptr(), cv.as_ptr(), err.as_mut_ptr().cast(), err.len()) };
+    if rc == 0 {
+        let n = err.iter().position(|&b| b == 0).unwrap_or(err.len());
+        let msg = String::from_utf8_lossy(&err[..n]);
+        bail!("{}", if msg.trim().is_empty() { "Gagal menyimpan ke brankas iOS" } else { msg.as_ref() });
+    }
+    if rc == 2 && !LOGGED_FALLBACK.swap(true, Relaxed) {
+        let n = err.iter().position(|&b| b == 0).unwrap_or(err.len());
+        let code = String::from_utf8_lossy(&err[..n]);
+        log(&format!("Keychain iOS tidak tersedia (OSStatus {code}); memakai brankas privat terenkripsi."));
+    }
+    Ok(())
 }
-pub fn secret_load(_: &str) -> Option<String> {
-    None
+pub fn secret_load(name: &str) -> Option<String> {
+    let cn = cstr(name);
+    let mut ptr: *mut c_char = std::ptr::null_mut();
+    let ok = unsafe { cancut_ios_secret_load(cn.as_ptr(), &mut ptr) };
+    if ok == 0 || ptr.is_null() {
+        return None;
+    }
+    let val = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { cancut_ios_free(ptr.cast()) };
+    Some(val)
 }
-pub fn secret_delete(_: &str) -> Result<()> {
+pub fn secret_delete(name: &str) -> Result<()> {
+    let cn = cstr(name);
+    let mut err = [0u8; 512];
+    let ok = unsafe { cancut_ios_secret_delete(cn.as_ptr(), err.as_mut_ptr().cast(), err.len()) };
+    if ok == 0 {
+        let n = err.iter().position(|&b| b == 0).unwrap_or(err.len());
+        let msg = String::from_utf8_lossy(&err[..n]);
+        bail!("{}", if msg.trim().is_empty() { "Gagal menghapus dari brankas iOS" } else { msg.as_ref() });
+    }
     Ok(())
 }
 

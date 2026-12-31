@@ -71,6 +71,13 @@ static NSString *media_import_dir(void) {
     return dir;
 }
 
+/// Folder sementara untuk file sensitif (mis. JSON Google Cloud OAuth) agar tidak pernah tertinggal di `Documents/media/`.
+static NSString *temp_import_dir(void) {
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"import"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
 static NSString *sanitize_filename(NSString *name) {
     if (!name || name.length == 0) {
         return @"media";
@@ -149,6 +156,26 @@ static NSString *import_file_url(NSURL *srcURL, NSString *suggestedName, NSStrin
         return nil;
     }
     return commit_temp_file(tmpURL, baseName, outErr);
+}
+
+/// Salin file ke `tmp/import/` (untuk file konfigurasi JSON OAuth) lalu dihapus Rust setelah dibaca.
+static NSString *import_temp_file_url(NSURL *srcURL, NSError **outErr) {
+    if (!srcURL || !srcURL.path) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"CanCutMedia" code:1 userInfo:@{ NSLocalizedDescriptionKey: @"Lokasi file sumber kosong" }];
+        }
+        return nil;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = temp_import_dir();
+    NSString *clean = sanitize_filename(srcURL.lastPathComponent ?: @"client.json");
+    NSString *dstPath = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@", NSUUID.UUID.UUIDString, clean]];
+    NSURL *dstURL = [NSURL fileURLWithPath:dstPath];
+    if (![fm copyItemAtURL:srcURL toURL:dstURL error:outErr]) {
+        [fm removeItemAtURL:dstURL error:nil];
+        return nil;
+    }
+    return dstPath;
 }
 
 /// Fallback bila `loadFileRepresentation` gagal pada foto (mis. Live Photo / edited / iCloud tertentu):
@@ -438,10 +465,11 @@ static NSMutableSet<CanCutPickerDelegate *> *active_pickers(void) {
         @autoreleasepool {
             NSMutableArray<NSString *> *paths = [NSMutableArray array];
             NSMutableArray<NSString *> *errors = [NSMutableArray array];
+            BOOL isJson = [self.pickKind isEqualToString:@"json"];
             for (NSURL *u in urls) {
                 BOOL scoped = [u startAccessingSecurityScopedResource];
                 NSError *err = nil;
-                NSString *copied = import_file_url(u, nil, nil, &err);
+                NSString *copied = isJson ? import_temp_file_url(u, &err) : import_file_url(u, nil, nil, &err);
                 if (scoped) {
                     [u stopAccessingSecurityScopedResource];
                 }
@@ -493,7 +521,10 @@ void cancut_ios_pick(const char *kind, int many) {
             picker.presentationController.delegate = delegate;
             [vc presentViewController:picker animated:YES completion:nil];
         } else {
-            UIDocumentPickerViewController *doc = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeItem ] asCopy:YES];
+            NSArray<UTType *> *types = [k isEqualToString:@"json"]
+                ? @[ UTTypeJSON, UTTypePlainText, UTTypeItem ]
+                : @[ UTTypeItem ];
+            UIDocumentPickerViewController *doc = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
             doc.allowsMultipleSelection = (many != 0);
             doc.delegate = delegate;
             doc.presentationController.delegate = delegate;

@@ -17,10 +17,7 @@ use std::io::{Read, Write};
 #[cfg(not(target_os = "ios"))]
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
-#[cfg(not(target_os = "ios"))]
 use std::time::{Duration, Instant};
-#[cfg(target_os = "ios")]
-use std::time::Instant;
 
 /// Folder tersembunyi milik CanCut di Drive pengguna. File Drive lainnya tidak bisa dibaca dengan izin ini.
 pub const DRIVE: &str = "https://www.googleapis.com/auth/drive.appdata";
@@ -140,7 +137,6 @@ pub(crate) fn http(url: &str, limit: Duration) -> ureq::Agent {
         .build()
         .into()
 }
-#[cfg(not(target_os = "ios"))]
 pub(crate) const OFFLINE: &str = "Google tidak terjangkau. Periksa sambungan internet";
 
 #[cfg(not(target_os = "ios"))]
@@ -159,7 +155,6 @@ fn base64url(b: &[u8]) -> String {
     }
     s
 }
-#[cfg(not(target_os = "ios"))]
 pub(crate) fn escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
@@ -241,20 +236,25 @@ impl Account {
         s.access = None;
         self.keep(&self.vault, None)
     }
-    #[cfg(not(target_os = "ios"))]
     fn client(&self) -> Result<Client> {
         self.state.lock().unwrap().client.clone().context("Login Google belum disiapkan")
     }
 
     /// Kirim formulir ke Google. Hasilnya status dan isi JSON.
-    #[cfg(not(target_os = "ios"))]
     fn form(&self, url: &str, fields: &[(&str, &str)]) -> Result<(u16, Value)> {
-        let mut r = http(url, Duration::from_secs(30)).post(url).send_form(fields.iter().copied()).map_err(|e| anyhow!("{OFFLINE} ({e})"))?;
-        let st = r.status().as_u16();
-        let t = r.body_mut().with_config().limit(1 << 20).read_to_string().map_err(|_| anyhow!(OFFLINE))?;
-        Ok((st, serde_json::from_str(&t).unwrap_or(Value::Null)))
+        #[cfg(not(target_os = "ios"))]
+        {
+            let mut r = http(url, Duration::from_secs(30)).post(url).send_form(fields.iter().copied()).map_err(|e| anyhow!("{OFFLINE} ({e})"))?;
+            let st = r.status().as_u16();
+            let t = r.body_mut().with_config().limit(1 << 20).read_to_string().map_err(|_| anyhow!(OFFLINE))?;
+            Ok((st, serde_json::from_str(&t).unwrap_or(Value::Null)))
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let r = crate::http_ios::post_form(url, fields, Duration::from_secs(30)).map_err(|e| anyhow!("{OFFLINE} ({e})"))?;
+            Ok((r.status, serde_json::from_slice(&r.body).unwrap_or(Value::Null)))
+        }
     }
-    #[cfg(not(target_os = "ios"))]
     fn refusal(st: u16, v: &Value) -> anyhow::Error {
         let e = v["error"].as_str().or(v["error_code"].as_str()).unwrap_or("");
         anyhow!(match e {
@@ -268,18 +268,10 @@ impl Account {
         })
     }
 
-    /// Login lewat browser komputer. Menunggu sampai selesai, dibatalkan, atau 10 menit.
+    /// Login lewat browser komputer (hanya desktop; iOS selalu memakai `login_code`).
     #[cfg(target_os = "ios")]
     pub fn login_browser(&self, _: &dyn Fn() -> bool) -> Result<Profile> {
-        bail!("Sinkronisasi Google Drive belum tersedia di iOS Tahap 1")
-    }
-    #[cfg(target_os = "ios")]
-    pub fn login_code(&self, _: &dyn Fn(Code), _: &dyn Fn() -> bool) -> Result<Profile> {
-        bail!("Sinkronisasi Google Drive belum tersedia di iOS Tahap 1")
-    }
-    #[cfg(target_os = "ios")]
-    pub fn token(&self) -> Result<String> {
-        bail!("Sinkronisasi Google Drive belum tersedia di iOS Tahap 1")
+        bail!("Gunakan login kode di iOS")
     }
 
     /// Login lewat browser komputer. Menunggu sampai selesai, dibatalkan, atau 10 menit.
@@ -318,7 +310,6 @@ impl Account {
     }
 
     /// Login dengan kode untuk HP. `show` menerima kode yang harus diketik pengguna.
-    #[cfg(not(target_os = "ios"))]
     pub fn login_code(&self, show: &dyn Fn(Code), stop: &dyn Fn() -> bool) -> Result<Profile> {
         let c = self.client()?;
         let (st, v) = self.form(&self.server.device, &[("client_id", &c.id), ("scope", &format!("openid email profile {DRIVE}"))])?;
@@ -346,15 +337,24 @@ impl Account {
         }
     }
 
-    #[cfg(not(target_os = "ios"))]
     fn accept(&self, v: &Value, stop: &dyn Fn() -> bool) -> Result<Profile> {
         let access = v["access_token"].as_str().context("Jawaban Google tidak lengkap")?;
         let refresh = v["refresh_token"].as_str().context("Google tidak memberi izin masuk yang bertahan. Coba login lagi.")?;
         ensure!(v["scope"].as_str().unwrap_or("").split(' ').any(|s| s == DRIVE), "Izin penyimpanan CanCut belum dicentang di halaman Google. Login lagi dan centang izinnya.");
         let u = &self.server.userinfo;
-        let mut r = http(u, Duration::from_secs(30)).get(u).header("Authorization", format!("Bearer {access}")).call().map_err(|e| anyhow!("{OFFLINE} ({e})"))?;
-        ensure!(r.status() == 200, "Nama akun tidak bisa dibaca dari Google ({})", r.status().as_u16());
-        let i: Value = r.body_mut().with_config().limit(1 << 20).read_json().context("Nama akun tidak bisa dibaca dari Google")?;
+        #[cfg(not(target_os = "ios"))]
+        let i: Value = {
+            let mut r = http(u, Duration::from_secs(30)).get(u).header("Authorization", format!("Bearer {access}")).call().map_err(|e| anyhow!("{OFFLINE} ({e})"))?;
+            ensure!(r.status() == 200, "Nama akun tidak bisa dibaca dari Google ({})", r.status().as_u16());
+            r.body_mut().with_config().limit(1 << 20).read_json().context("Nama akun tidak bisa dibaca dari Google")?
+        };
+        #[cfg(target_os = "ios")]
+        let i: Value = {
+            let auth = format!("Bearer {access}");
+            let r = crate::http_ios::request("GET", u, &[("Authorization", &auth)], None, Duration::from_secs(30), 1 << 20, false, Some(stop)).map_err(|e| anyhow!("{OFFLINE} ({e})"))?;
+            ensure!(r.status == 200, "Nama akun tidak bisa dibaca dari Google ({})", r.status);
+            serde_json::from_slice(&r.body).context("Nama akun tidak bisa dibaca dari Google")?
+        };
         let email = i["email"].as_str().context("Google tidak mengirim alamat email akun")?.to_string();
         let who = Profile { name: i["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(&email).into(), email };
         ensure!(!stop(), "Dibatalkan");
@@ -367,7 +367,6 @@ impl Account {
     }
 
     /// Izin sementara untuk memanggil Drive, diperbarui sendiri bila habis.
-    #[cfg(not(target_os = "ios"))]
     pub fn token(&self) -> Result<String> {
         let (saved, client) = {
             let s = self.state.lock().unwrap();
@@ -394,7 +393,6 @@ impl Account {
         Ok(t)
     }
     /// Drive menolak izin sementara ini; minta yang baru pada panggilan berikutnya.
-    #[cfg(not(target_os = "ios"))]
     pub(crate) fn stale(&self, token: &str) {
         let mut s = self.state.lock().unwrap();
         if s.access.as_ref().is_some_and(|a| a.0 == token) {
@@ -414,7 +412,6 @@ impl Default for Account {
 }
 
 /// Dianggap habis semenit lebih awal supaya tidak kedaluwarsa di tengah jalan.
-#[cfg(not(target_os = "ios"))]
 fn until(v: &Value) -> Instant {
     Instant::now() + Duration::from_secs(v["expires_in"].as_u64().unwrap_or(3600).min(86_400).saturating_sub(60))
 }

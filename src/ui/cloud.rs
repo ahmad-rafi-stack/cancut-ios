@@ -176,6 +176,11 @@ impl App {
             anyhow::ensure!(m.len() < 64 << 10, "Ini bukan file JSON dari Google Cloud");
             self.awan.account.set_client(Some(Client::from_json(&std::fs::read_to_string(f)?)?))
         });
+        // Hapus salinan sementara file rahasia OAuth di iOS agar tidak tertinggal di disk.
+        #[cfg(target_os = "ios")]
+        if f.starts_with(std::env::temp_dir()) {
+            let _ = std::fs::remove_file(f);
+        }
         match r {
             Ok(()) => self.awan.error.clear(),
             Err(e) => self.awan.error = format!("{e:#}"),
@@ -302,6 +307,8 @@ impl App {
         });
         if wide(ui, true, "Salin kode dan buka Google") {
             ui.ctx().copy_text(k.code.clone());
+            #[cfg(target_os = "ios")]
+            crate::sistem::copy_text(&k.code);
             self.browse(&k.url);
         }
         ui.horizontal(|ui| {
@@ -513,7 +520,7 @@ impl App {
         if self.awan.items.is_none() && !self.awan.loading && self.awan.trouble.is_empty() {
             self.cloud_list();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!self.awan.loading, egui::Button::new(format!("{} Muat ulang", ic::ARROW_CLOCKWISE))).clicked() {
                 self.cloud_list();
             }

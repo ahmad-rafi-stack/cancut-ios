@@ -128,7 +128,7 @@ impl App {
                 }
             });
             let note = if cfg!(target_os = "ios") {
-                "Penyimpanan kunci aman belum aktif di iOS Tahap 1."
+                "Disimpan aman di perangkat iOS, bukan di file proyek."
             } else if crate::sistem::PONSEL {
                 "Disimpan terenkripsi oleh Android, bukan di file proyek."
             } else {

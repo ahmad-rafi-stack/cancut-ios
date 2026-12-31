@@ -2,44 +2,34 @@
 //! Tidak ada yang diunggah tanpa diminta. Tiap file dikenali dari sidik SHA-256 isinya, jadi video
 //! yang sama tidak diunggah dua kali dan file yang rusak di jalan ditolak.
 #[cfg(not(target_os = "ios"))]
-use crate::akun::{Account, DRIVE, OFFLINE, escape, http};
+use crate::akun::http;
+use crate::akun::{Account, DRIVE, OFFLINE, escape};
 #[cfg(target_os = "ios")]
-use crate::akun::Account;
+use crate::http_ios::{self, Response as IosResp, StreamOutcome};
 use crate::model::Project;
 use crate::store::{load_file, project_path, write_atomic};
 use crate::update::hex;
-#[cfg(not(target_os = "ios"))]
 use anyhow::{Context, Result, anyhow, bail, ensure};
-#[cfg(target_os = "ios")]
-use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_os = "ios"))]
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-#[cfg(not(target_os = "ios"))]
-use std::collections::BTreeSet;
-#[cfg(not(target_os = "ios"))]
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 #[cfg(not(target_os = "ios"))]
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_os = "ios"))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-#[cfg(target_os = "ios")]
-use std::time::SystemTime;
 
-#[cfg(not(target_os = "ios"))]
 const MARK: &str = "awan:";
-/// Kelipatan 256 KB, sesuai aturan Drive.
+/// Kelipatan 256 KB, sesuai aturan Drive (4 MiB di iOS agar hemat RAM 3 GB).
+#[cfg(target_os = "ios")]
+const PART: u64 = 4 << 20;
 #[cfg(not(target_os = "ios"))]
 const PART: u64 = 8 << 20;
-#[cfg(not(target_os = "ios"))]
 const TRIES: u32 = 6;
-#[cfg(not(target_os = "ios"))]
 const MANIFEST_MAX: u64 = 64 << 20;
-#[cfg(not(target_os = "ios"))]
 const COVER_MAX: u64 = 1 << 20;
 
 /// Keterangan singkat untuk daftar cloud, disimpan di kolom deskripsi file.
@@ -82,14 +72,12 @@ pub struct Fetched {
     stamp: String,
 }
 
-#[cfg(not(target_os = "ios"))]
 #[derive(Clone, Serialize, Deserialize)]
 struct Part {
     sha256: String,
     size: u64,
     name: String,
 }
-#[cfg(not(target_os = "ios"))]
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     cancut: u32,
@@ -107,7 +95,6 @@ struct Memory {
     hashes: BTreeMap<String, (u64, u64, String)>,
 }
 
-#[cfg(not(target_os = "ios"))]
 #[derive(Clone)]
 struct Remote {
     id: String,
@@ -130,21 +117,17 @@ fn sha(s: &str) -> bool {
 fn local_hash(p: &Project) -> Result<String> {
     Ok(hex(&Sha256::digest(serde_json::to_vec(p)?)))
 }
-#[cfg(not(target_os = "ios"))]
 fn mtime(m: &std::fs::Metadata) -> u64 {
     m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 /// Semua lokasi file yang dipakai proyek: media dan LUT.
-#[cfg(not(target_os = "ios"))]
 fn paths(p: &mut Project) -> impl Iterator<Item = &mut String> {
     p.media.iter_mut().map(|m| &mut m.path).chain(p.tracks.iter_mut().flat_map(|t| &mut t.clips).filter_map(|c| c.lut.as_mut()).map(|l| &mut l.path))
 }
-#[cfg(not(target_os = "ios"))]
 fn base(p: &str) -> &str {
     p.rsplit(['/', '\\']).next().unwrap_or(p)
 }
 /// Nama file dari cloud tidak dipercaya begitu saja: tanpa folder, tanpa huruf terlarang.
-#[cfg(not(target_os = "ios"))]
 fn tidy(name: &str) -> String {
     let s: String = base(name).chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '-' } else { c }).collect();
     let (stem, ext) = s.rsplit_once('.').unwrap_or((&s, ""));
@@ -155,7 +138,6 @@ fn tidy(name: &str) -> String {
     format!("{}{stem}{}{ext}", if plain { "" } else { "_" }, if ext.is_empty() { "" } else { "." })
 }
 /// "2026-12-27T10:20:30.123Z" menjadi waktu sistem.
-#[cfg(not(target_os = "ios"))]
 fn time(s: &str) -> SystemTime {
     let n: Vec<i64> = s.split(|c: char| !c.is_ascii_digit()).take(6).filter_map(|v| v.parse().ok()).collect();
     let [y, m, d, h, min, sec] = n[..] else { return UNIX_EPOCH };
@@ -196,28 +178,7 @@ impl Cloud {
 
     // ---------- Percakapan dengan Drive ----------
 
-    #[cfg(target_os = "ios")]
-    pub fn list(&self) -> Result<(Vec<Item>, Option<Space>)> {
-        bail!("Cloud Google Drive belum tersedia di iOS Tahap 1")
-    }
-    #[cfg(target_os = "ios")]
-    pub fn covers(&self, _: &[Item]) -> bool {
-        false
-    }
-    #[cfg(target_os = "ios")]
-    pub fn upload(&self, _: &Project, _: bool, _: &dyn Fn() -> bool, _: &dyn Fn(f32)) -> Result<Sent> {
-        bail!("Cloud Google Drive belum tersedia di iOS Tahap 1")
-    }
-    #[cfg(target_os = "ios")]
-    pub fn download(&self, _: &Item, _: &dyn Fn() -> bool, _: &dyn Fn(f32)) -> Result<Fetched> {
-        bail!("Cloud Google Drive belum tersedia di iOS Tahap 1")
-    }
-    #[cfg(target_os = "ios")]
-    pub fn remove(&self, _: &Item) -> Result<()> {
-        bail!("Cloud Google Drive belum tersedia di iOS Tahap 1")
-    }
-
-    /// Panggil Drive; izin yang habis diperbarui sekali, gangguan singkat diulang.
+    /// Panggil Drive (desktop/Android via `ureq`); izin yang habis diperbarui sekali, gangguan singkat diulang.
     #[cfg(not(target_os = "ios"))]
     fn call(&self, stop: &dyn Fn() -> bool, f: &dyn Fn(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<ureq::http::Response<ureq::Body>> {
         let mut renewed = false;
@@ -249,11 +210,53 @@ impl Cloud {
         }
         unreachable!()
     }
-    #[cfg(not(target_os = "ios"))]
-    fn json(&self, url: &str, stop: &dyn Fn() -> bool) -> Result<Value> {
-        self.call(stop, &|t| http(url, Duration::from_secs(60)).get(url).header("Authorization", format!("Bearer {t}")).call())?.body_mut().with_config().limit(MANIFEST_MAX).read_json().context("Jawaban Google Drive tidak bisa dibaca")
+    /// Panggil Drive (iOS native `NSURLSession`); izin yang habis diperbarui sekali, gangguan singkat diulang.
+    #[cfg(target_os = "ios")]
+    fn call_ios(&self, stop: &dyn Fn() -> bool, f: &dyn Fn(&str) -> Result<IosResp>) -> Result<IosResp> {
+        let mut renewed = false;
+        for n in 0.. {
+            ensure!(!stop(), "Dibatalkan");
+            let t = self.account.token()?;
+            match f(&t) {
+                Ok(r) if r.status == 401 && !renewed => {
+                    renewed = true;
+                    self.account.stale(&t);
+                    continue;
+                }
+                Ok(r) => {
+                    let st = r.status;
+                    if st < 400 {
+                        return Ok(r);
+                    }
+                    let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+                    let why = v.pointer("/error/errors/0/reason").and_then(Value::as_str).unwrap_or("");
+                    let again = st == 429 || st >= 500 || why.contains("ateLimitExceeded");
+                    if !again || n >= TRIES {
+                        return Err(refusal(st, why, v.pointer("/error/message").and_then(Value::as_str).unwrap_or("")));
+                    }
+                }
+                Err(_) if n < TRIES && !stop() => {}
+                Err(e) if stop() => bail!("{e}"),
+                Err(e) => bail!("{OFFLINE} ({e})"),
+            }
+            pause(n, stop)?;
+        }
+        unreachable!()
     }
-    #[cfg(not(target_os = "ios"))]
+    fn json(&self, url: &str, stop: &dyn Fn() -> bool) -> Result<Value> {
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.call(stop, &|t| http(url, Duration::from_secs(60)).get(url).header("Authorization", format!("Bearer {t}")).call())?.body_mut().with_config().limit(MANIFEST_MAX).read_json().context("Jawaban Google Drive tidak bisa dibaca")
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let r = self.call_ios(stop, &|t| {
+                let auth = format!("Bearer {t}");
+                http_ios::request("GET", url, &[("Authorization", &auth)], None, Duration::from_secs(60), MANIFEST_MAX as usize, false, Some(stop))
+            })?;
+            serde_json::from_slice(&r.body).context("Jawaban Google Drive tidak bisa dibaca")
+        }
+    }
     fn files(&self, stop: &dyn Fn() -> bool) -> Result<Vec<Remote>> {
         let (mut out, mut page) = (vec![], String::new());
         loop {
@@ -268,7 +271,6 @@ impl Cloud {
         }
     }
     /// Proyek di cloud, terbaru dulu, dan ruang Drive yang terpakai.
-    #[cfg(not(target_os = "ios"))]
     pub fn list(&self) -> Result<(Vec<Item>, Option<Space>)> {
         let go = || false;
         let items = items(&self.files(&go)?);
@@ -283,7 +285,6 @@ impl Cloud {
         i.cover.as_ref().map(|c| self.data.join("sampul-awan").join(format!("{}.jpg", c.1)))
     }
     /// Unduh sampul yang belum ada. Kegagalan di sini tidak mengganggu daftarnya.
-    #[cfg(not(target_os = "ios"))]
     pub fn covers(&self, v: &[Item]) -> bool {
         let mut new = false;
         for (p, (id, want)) in v.iter().filter_map(|i| Some((self.cover_path(i)?, i.cover.as_ref()?))) {
@@ -292,8 +293,19 @@ impl Cloud {
             }
             let url = format!("{}/files/{}?alt=media", self.account.server.drive, escape(id));
             let get = || -> Result<()> {
-                let mut b = vec![];
-                self.call(&|| false, &|t| http(&url, Duration::from_secs(30)).get(&url).header("Authorization", format!("Bearer {t}")).call())?.into_body().into_reader().take(COVER_MAX).read_to_end(&mut b)?;
+                #[cfg(not(target_os = "ios"))]
+                let b = {
+                    let mut b = vec![];
+                    self.call(&|| false, &|t| http(&url, Duration::from_secs(30)).get(&url).header("Authorization", format!("Bearer {t}")).call())?.into_body().into_reader().take(COVER_MAX).read_to_end(&mut b)?;
+                    b
+                };
+                #[cfg(target_os = "ios")]
+                let b = self
+                    .call_ios(&|| false, &|t| {
+                        let auth = format!("Bearer {t}");
+                        http_ios::request("GET", &url, &[("Authorization", &auth)], None, Duration::from_secs(30), COVER_MAX as usize, false, None)
+                    })?
+                    .body;
                 ensure!(&hex(&Sha256::digest(&b)) == want, "Sampul rusak");
                 std::fs::create_dir_all(p.parent().unwrap())?;
                 write_atomic(&p, &b)
@@ -308,8 +320,7 @@ impl Cloud {
     }
 
     /// Unggah satu file. `over` menggantikan isi file yang sudah ada.
-    #[cfg(not(target_os = "ios"))]
-    fn put(&self, name: &str, about: &str, over: Option<&str>, f: &mut File, size: u64, want: &str, stop: &dyn Fn() -> bool, sent: &mut dyn FnMut(u64)) -> Result<Remote> {
+    fn put(&self, name: &str, about: &str, over: Option<&str>, path: &Path, size: u64, want: &str, stop: &dyn Fn() -> bool, sent: &mut dyn FnMut(u64)) -> Result<Remote> {
         let mut meta = json!({"name": name, "description": about, "mimeType": "application/octet-stream"});
         if over.is_none() {
             meta["parents"] = json!(["appDataFolder"]);
@@ -317,38 +328,95 @@ impl Cloud {
         let base = &self.account.server.upload;
         let url = format!("{base}{}?uploadType=resumable&fields={}", over.map_or(String::new(), |i| format!("/{}", escape(i))), escape("id,name,size,sha256Checksum,modifiedTime,description"));
         let begin = || -> Result<String> {
-            let r = self.call(stop, &|t| {
-                let a = http(&url, Duration::from_secs(60));
-                let q = if over.is_some() { a.patch(&url) } else { a.post(&url) };
-                q.header("Authorization", format!("Bearer {t}")).header("X-Upload-Content-Length", size.to_string()).send_json(&meta)
-            })?;
-            let l = r.headers().get("location").and_then(|v| v.to_str().ok()).context("Google Drive tidak memberi tempat mengunggah")?;
+            #[cfg(not(target_os = "ios"))]
+            let l: String = {
+                let r = self.call(stop, &|t| {
+                    let a = http(&url, Duration::from_secs(60));
+                    let q = if over.is_some() { a.patch(&url) } else { a.post(&url) };
+                    q.header("Authorization", format!("Bearer {t}")).header("X-Upload-Content-Length", size.to_string()).send_json(&meta)
+                })?;
+                r.headers().get("location").and_then(|v| v.to_str().ok()).context("Google Drive tidak memberi tempat mengunggah")?.into()
+            };
+            #[cfg(target_os = "ios")]
+            let l: String = {
+                let meta_bytes = serde_json::to_vec(&meta)?;
+                let method = if over.is_some() { "PATCH" } else { "POST" };
+                let size_s = size.to_string();
+                let r = self.call_ios(stop, &|t| {
+                    let auth = format!("Bearer {t}");
+                    http_ios::request(
+                        method,
+                        &url,
+                        &[("Authorization", &auth), ("Content-Type", "application/json; charset=utf-8"), ("X-Upload-Content-Length", &size_s)],
+                        Some(&meta_bytes),
+                        Duration::from_secs(60),
+                        1 << 20,
+                        false,
+                        Some(stop),
+                    )
+                })?;
+                r.header("location").context("Google Drive tidak memberi tempat mengunggah")?.into()
+            };
             // Alamat sesi adalah kunci menulis, jadi tidak boleh turun ke http biasa.
             ensure!(l.starts_with("https://") || !base.starts_with("https://"), "Alamat unggahan tidak aman");
-            Ok(l.into())
+            Ok(l)
         };
+        #[cfg(not(target_os = "ios"))]
+        let mut f = File::open(path)?;
         let (mut session, mut at, mut bad, mut restarted, mut ask) = (begin()?, 0u64, 0u32, false, false);
         loop {
             ensure!(!stop(), "Dibatalkan");
-            let http = http(&session, Duration::from_secs(1800));
             let n = PART.min(size - at);
-            let r = if ask {
-                http.put(&session).header("Content-Range", format!("bytes */{size}")).send_empty()
-            } else {
-                f.seek(SeekFrom::Start(at))?;
-                let mut now = at;
-                let mut tell = |k: u64| {
-                    now += k;
-                    sent(now);
-                };
-                let mut body = Feed { f: (&mut *f).take(n), stop, sent: &mut tell };
-                http.put(&session).header("Content-Range", format!("bytes {at}-{}/{size}", at + n - 1)).header("Content-Length", n.to_string()).send(ureq::SendBody::from_reader(&mut body))
+            // Kirim 1 potongan (atau probe status `ask`), kembalikan (status, header Range, body).
+            let res: Result<(u16, Option<String>, Vec<u8>)> = {
+                #[cfg(not(target_os = "ios"))]
+                {
+                    let http = http(&session, Duration::from_secs(1800));
+                    let r = if ask {
+                        http.put(&session).header("Content-Range", format!("bytes */{size}")).send_empty()
+                    } else {
+                        f.seek(SeekFrom::Start(at))?;
+                        let mut now = at;
+                        let mut tell = |k: u64| {
+                            now += k;
+                            sent(now);
+                        };
+                        let mut body = Feed { f: (&mut f).take(n), stop, sent: &mut tell };
+                        http.put(&session).header("Content-Range", format!("bytes {at}-{}/{size}", at + n - 1)).header("Content-Length", n.to_string()).send(ureq::SendBody::from_reader(&mut body))
+                    };
+                    match r {
+                        Ok(mut r) => {
+                            let st = r.status().as_u16();
+                            let range = r.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from);
+                            let mut body = vec![];
+                            if st != 308 {
+                                let _ = r.into_body().into_reader().take(1 << 20).read_to_end(&mut body);
+                            }
+                            Ok((st, range, body))
+                        }
+                        Err(e) => Err(anyhow!("{e}")),
+                    }
+                }
+                #[cfg(target_os = "ios")]
+                {
+                    let r = if ask {
+                        let cr = format!("bytes */{size}");
+                        http_ios::request("PUT", &session, &[("Content-Range", &cr)], None, Duration::from_secs(120), 1 << 20, false, Some(stop))
+                    } else {
+                        let cr = format!("bytes {at}-{}/{size}", at + n - 1);
+                        http_ios::upload_file_slice(&session, path, at, n, &[("Content-Range", &cr)], Duration::from_secs(1800), stop, &mut |k| sent(at + k))
+                    };
+                    r.map(|r| {
+                        let range = r.header("range").map(String::from);
+                        (r.status, range, r.body)
+                    })
+                }
             };
             ensure!(!stop(), "Dibatalkan");
-            match r {
-                Ok(mut r) => match r.status().as_u16() {
+            match res {
+                Ok((st, range, body)) => match st {
                     200 | 201 => {
-                        let v: Value = r.body_mut().with_config().limit(1 << 20).read_json().context("Jawaban Google Drive tidak bisa dibaca")?;
+                        let v: Value = serde_json::from_slice(&body).context("Jawaban Google Drive tidak bisa dibaca")?;
                         let x = remote(&v);
                         if x.size != size || x.sha256 != want {
                             if over.is_none() {
@@ -359,7 +427,7 @@ impl Cloud {
                         return Ok(x);
                     }
                     308 => {
-                        let got = r.headers().get("range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('-').next()?.parse::<u64>().ok()).map_or(0, |v| v + 1).min(size);
+                        let got = range.as_deref().and_then(|v| v.rsplit('-').next()?.parse::<u64>().ok()).map_or(0, |v| v + 1).min(size);
                         if got > at {
                             bad = 0;
                         } else if !ask {
@@ -381,7 +449,7 @@ impl Cloud {
                         ask = true;
                     }
                     st => {
-                        let v: Value = r.body_mut().with_config().limit(1 << 20).read_json().unwrap_or_default();
+                        let v: Value = serde_json::from_slice(&body).unwrap_or_default();
                         return Err(refusal(st, v.pointer("/error/errors/0/reason").and_then(Value::as_str).unwrap_or(""), v.pointer("/error/message").and_then(Value::as_str).unwrap_or("")));
                     }
                 },
@@ -397,17 +465,38 @@ impl Cloud {
             }
         }
     }
-    #[cfg(not(target_os = "ios"))]
     fn erase(&self, id: &str) -> Result<()> {
         let url = format!("{}/files/{}", self.account.server.drive, escape(id));
-        self.call(&|| false, &|t| http(&url, Duration::from_secs(60)).delete(&url).header("Authorization", format!("Bearer {t}")).call()).map(|_| ())
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.call(&|| false, &|t| http(&url, Duration::from_secs(60)).delete(&url).header("Authorization", format!("Bearer {t}")).call()).map(|_| ())
+        }
+        #[cfg(target_os = "ios")]
+        {
+            self.call_ios(&|| false, &|t| {
+                let auth = format!("Bearer {t}");
+                http_ios::request("DELETE", &url, &[("Authorization", &auth)], None, Duration::from_secs(60), 1 << 20, false, None)
+            })
+            .map(|_| ())
+        }
     }
-    #[cfg(not(target_os = "ios"))]
     fn manifest(&self, r: &Remote, stop: &dyn Fn() -> bool) -> Result<Manifest> {
         ensure!(r.size < MANIFEST_MAX, "Proyek di cloud tidak valid");
         let url = format!("{}/files/{}?alt=media", self.account.server.drive, escape(&r.id));
-        let mut b = vec![];
-        self.call(stop, &|t| http(&url, Duration::from_secs(120)).get(&url).header("Authorization", format!("Bearer {t}")).call())?.into_body().into_reader().take(MANIFEST_MAX).read_to_end(&mut b).context("Unduhan terputus")?;
+        #[cfg(not(target_os = "ios"))]
+        let b = {
+            let mut b = vec![];
+            self.call(stop, &|t| http(&url, Duration::from_secs(120)).get(&url).header("Authorization", format!("Bearer {t}")).call())?.into_body().into_reader().take(MANIFEST_MAX).read_to_end(&mut b).context("Unduhan terputus")?;
+            b
+        };
+        #[cfg(target_os = "ios")]
+        let b = self
+            .call_ios(stop, &|t| {
+                let auth = format!("Bearer {t}");
+                http_ios::request("GET", &url, &[("Authorization", &auth)], None, Duration::from_secs(120), MANIFEST_MAX as usize, false, Some(stop))
+            })
+            .context("Unduhan terputus")?
+            .body;
         ensure!(hex(&Sha256::digest(&b)) == r.sha256, "Proyek di cloud berubah saat diunduh. Coba lagi.");
         let m: Manifest = serde_json::from_slice(&b).map_err(|_| anyhow!("Proyek ini dibuat versi CanCut yang lebih baru. Perbarui CanCut dulu."))?;
         ensure!(m.cancut == 1, "Proyek ini dibuat versi CanCut yang lebih baru. Perbarui CanCut dulu.");
@@ -419,7 +508,6 @@ impl Cloud {
 
     // ---------- Unggah ----------
 
-    #[cfg(not(target_os = "ios"))]
     fn hash(&self, path: &str, stop: &dyn Fn() -> bool, read: &mut dyn FnMut(u64)) -> Result<Part> {
         let gone = || format!("{} tidak ditemukan. Buka proyeknya dan hubungkan ulang filenya dulu.", base(path));
         let mut f = File::open(path).with_context(gone)?;
@@ -450,7 +538,6 @@ impl Cloud {
         Ok(Part { sha256, size, name: base(path).into() })
     }
     /// Unggah proyek beserta medianya. `over` menimpa versi cloud meski diubah dari perangkat lain.
-    #[cfg(not(target_os = "ios"))]
     pub fn upload(&self, p: &Project, over: bool, stop: &dyn Fn() -> bool, progress: &dyn Fn(f32)) -> Result<Sent> {
         let there = self.files(stop)?;
         let name = format!("proyek-{}", p.id);
@@ -483,9 +570,8 @@ impl Cloud {
             if have.contains(x.sha256.as_str()) || parts.iter().take_while(|y| y.0 != path).any(|y| y.1.sha256 == x.sha256) {
                 continue;
             }
-            let mut f = File::open(path)?;
-            ensure!(f.metadata()?.len() == x.size, "{} berubah saat diunggah. Coba lagi.", x.name);
-            let r = self.put(&format!("media-{}", x.sha256), "", None, &mut f, x.size, &x.sha256, stop, &mut |n| progress(0.1 + 0.88 * (before + n) as f32 / total as f32));
+            ensure!(std::fs::metadata(path)?.len() == x.size, "{} berubah saat diunggah. Coba lagi.", x.name);
+            let r = self.put(&format!("media-{}", x.sha256), "", None, Path::new(path), x.size, &x.sha256, stop, &mut |n| progress(0.1 + 0.88 * (before + n) as f32 / total as f32));
             if r.is_err() && !stop() {
                 // Bisa jadi isinya berubah tanpa mengubah ukuran dan waktu; hitung ulang lain kali.
                 self.remember(|m| {
@@ -503,25 +589,22 @@ impl Cloud {
         let b = serde_json::to_vec(&Manifest { cancut: 1, project: q, files })?;
         let tmp = self.data.join("unggah.tmp");
         std::fs::write(&tmp, &b)?;
-        let mut f = File::open(&tmp)?;
-        let r = self.put(&name, &serde_json::to_string(&brief)?, old.first().map(|o| o.id.as_str()), &mut f, b.len() as u64, &hex(&Sha256::digest(&b)), stop, &mut |_| ());
-        drop(f);
+        let r = self.put(&name, &serde_json::to_string(&brief)?, old.first().map(|o| o.id.as_str()), &tmp, b.len() as u64, &hex(&Sha256::digest(&b)), stop, &mut |_| ());
         let _ = std::fs::remove_file(&tmp);
         let r = r?;
         for x in old.iter().skip(1) {
             let _ = self.erase(&x.id);
         }
         // Sampul hanya hiasan: gagal di sini tidak menggagalkan unggahan.
-        if let Ok(b) = std::fs::read(crate::store::cover_path(&self.data, &p.id))
+        let cover_p = crate::store::cover_path(&self.data, &p.id);
+        if let Ok(b) = std::fs::read(&cover_p)
             && !b.is_empty()
             && (b.len() as u64) < COVER_MAX
         {
             let (name, want) = (format!("sampul-{}", p.id), hex(&Sha256::digest(&b)));
             let was = there.iter().find(|r| r.name == name);
-            if was.is_none_or(|w| w.sha256 != want)
-                && let Ok(mut f) = File::open(crate::store::cover_path(&self.data, &p.id))
-            {
-                let _ = self.put(&name, "", was.map(|w| w.id.as_str()), &mut f, b.len() as u64, &want, stop, &mut |_| ());
+            if was.is_none_or(|w| w.sha256 != want) {
+                let _ = self.put(&name, "", was.map(|w| w.id.as_str()), &cover_p, b.len() as u64, &want, stop, &mut |_| ());
             }
         }
         let local = local_hash(p)?;
@@ -538,7 +621,6 @@ impl Cloud {
     // ---------- Unduh ----------
 
     /// Unduh proyek dan medianya, lalu periksa tiap file. Daftar proyek belum diubah.
-    #[cfg(not(target_os = "ios"))]
     pub fn download(&self, i: &Item, stop: &dyn Fn() -> bool, progress: &dyn Fn(f32)) -> Result<Fetched> {
         let there = self.files(stop)?;
         let r = there.iter().find(|r| r.id == i.file).context("Proyek ini sudah tidak ada di cloud. Muat ulang daftarnya.")?;
@@ -585,7 +667,6 @@ impl Cloud {
         progress(1.0);
         Ok(Fetched { project: p, stamp: r.sha256.clone() })
     }
-    #[cfg(not(target_os = "ios"))]
     fn get(&self, r: &Remote, f: &Part, stop: &dyn Fn() -> bool, progress: &dyn Fn(u64)) -> Result<PathBuf> {
         let dir = self.data.join("awan").join(&f.sha256);
         std::fs::create_dir_all(&dir)?;
@@ -594,6 +675,7 @@ impl Cloud {
             let mut o = File::create(&tmp)?;
             let (mut h, mut n, mut bad) = (Sha256::new(), 0u64, 0);
             let url = format!("{}/files/{}?alt=media", self.account.server.drive, escape(&r.id));
+            #[cfg(not(target_os = "ios"))]
             while n < f.size {
                 let x = self.call(stop, &|t| {
                     let q = http(&url, Duration::from_secs(6 * 3600)).get(&url).header("Authorization", format!("Bearer {t}"));
@@ -616,6 +698,90 @@ impl Cloud {
                     bad = if n > start { 0 } else { bad + 1 };
                     ensure!(bad < TRIES, "Unduhan terputus. {OFFLINE}.");
                     pause(bad, stop)?;
+                }
+            }
+            #[cfg(target_os = "ios")]
+            {
+                let mut renewed = false;
+                while n < f.size {
+                    ensure!(!stop(), "Dibatalkan");
+                    let t = self.account.token()?;
+                    let auth = format!("Bearer {t}");
+                    let range = (n > 0).then(|| format!("bytes={n}-"));
+                    let mut hdrs: Vec<(&str, &str)> = vec![("Authorization", &auth)];
+                    if let Some(ref rg) = range {
+                        hdrs.push(("Range", rg));
+                    }
+                    let want_st: u16 = if n == 0 { 200 } else { 206 };
+                    let start = n;
+                    let got_st = std::cell::Cell::new(0u16);
+                    let mut err_body: Vec<u8> = vec![];
+                    let mut write_err: Option<std::io::Error> = None;
+                    let res = http_ios::download_stream(
+                        &url,
+                        &hdrs,
+                        Duration::from_secs(6 * 3600),
+                        false,
+                        stop,
+                        &mut |st, _| {
+                            got_st.set(st);
+                            st == want_st || st >= 400
+                        },
+                        &mut |chunk| {
+                            if got_st.get() >= 400 {
+                                let rem = (1usize << 20).saturating_sub(err_body.len());
+                                err_body.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                                return true;
+                            }
+                            let allow = (f.size.saturating_sub(n) + 1).min(chunk.len() as u64) as usize;
+                            if allow == 0 {
+                                return false;
+                            }
+                            if let Err(e) = o.write_all(&chunk[..allow]) {
+                                write_err = Some(e);
+                                return false;
+                            }
+                            h.update(&chunk[..allow]);
+                            n += allow as u64;
+                            progress(n.min(f.size));
+                            n <= f.size
+                        },
+                    );
+                    ensure!(!stop(), "Dibatalkan");
+                    if let Some(e) = write_err {
+                        return Err(e).context("Tidak bisa menulis unduhan");
+                    }
+                    match res {
+                        Ok(StreamOutcome::Done(st)) | Ok(StreamOutcome::Stopped(st)) => {
+                            if st == 401 && !renewed {
+                                renewed = true;
+                                self.account.stale(&t);
+                                continue;
+                            }
+                            if st >= 400 {
+                                let v: Value = serde_json::from_slice(&err_body).unwrap_or_default();
+                                let why = v.pointer("/error/errors/0/reason").and_then(Value::as_str).unwrap_or("");
+                                let again = st == 429 || st >= 500 || why.contains("ateLimitExceeded");
+                                if !again || bad >= TRIES {
+                                    return Err(refusal(st, why, v.pointer("/error/message").and_then(Value::as_str).unwrap_or("")));
+                                }
+                                bad += 1;
+                                pause(bad - 1, stop)?;
+                                continue;
+                            }
+                            ensure!(st == want_st, "Unduhan tidak bisa dilanjutkan. Coba lagi.");
+                            if n < f.size {
+                                bad = if n > start { 0 } else { bad + 1 };
+                                ensure!(bad < TRIES, "Unduhan terputus. {OFFLINE}.");
+                                pause(bad, stop)?;
+                            }
+                        }
+                        Err(e) => {
+                            bad = if n > start { 0 } else { bad + 1 };
+                            ensure!(bad < TRIES, "Unduhan terputus. {OFFLINE} ({e})");
+                            pause(bad, stop)?;
+                        }
+                    }
                 }
             }
             o.sync_all()?;
@@ -655,7 +821,6 @@ impl Cloud {
     }
 
     /// Hapus proyek dari cloud, lalu media yang tidak dipakai proyek cloud lain.
-    #[cfg(not(target_os = "ios"))]
     pub fn remove(&self, i: &Item) -> Result<()> {
         let go = || false;
         let there = self.files(&go)?;
@@ -722,20 +887,16 @@ pub fn sweep(data: &Path) -> u64 {
     n
 }
 
-#[cfg(not(target_os = "ios"))]
 fn f_len(p: &str) -> Option<u64> {
     std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len())
 }
-#[cfg(not(target_os = "ios"))]
 fn tidy_label(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(200).collect()
 }
-#[cfg(not(target_os = "ios"))]
 fn remote(v: &Value) -> Remote {
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     Remote { id: s("id"), name: s("name"), size: s("size").parse().unwrap_or(0), sha256: s("sha256Checksum"), modified: s("modifiedTime"), description: s("description") }
 }
-#[cfg(not(target_os = "ios"))]
 fn items(v: &[Remote]) -> Vec<Item> {
     let mut out: BTreeMap<&str, Item> = BTreeMap::new();
     for r in v {
@@ -752,7 +913,6 @@ fn items(v: &[Remote]) -> Vec<Item> {
     out.sort_by(|a, b| (b.modified, &b.project).cmp(&(a.modified, &a.project)));
     out
 }
-#[cfg(not(target_os = "ios"))]
 fn pause(n: u32, stop: &dyn Fn() -> bool) -> Result<()> {
     for _ in 0..(4u32 << n.min(5)) {
         ensure!(!stop(), "Dibatalkan");
@@ -760,7 +920,6 @@ fn pause(n: u32, stop: &dyn Fn() -> bool) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(not(target_os = "ios"))]
 fn refusal(st: u16, why: &str, text: &str) -> anyhow::Error {
     anyhow!(match (st, why) {
         (_, "storageQuotaExceeded") => "Ruang Google Drive Anda penuh. Kosongkan sebagian dulu.".into(),

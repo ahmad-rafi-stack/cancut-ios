@@ -14,6 +14,7 @@ use anyhow::{Result, bail};
 #[cfg(not(target_os = "ios"))]
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
 use std::process::Command;
 #[cfg(not(target_os = "ios"))]
 use std::sync::atomic::Ordering::Relaxed;
