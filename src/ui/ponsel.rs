@@ -4,7 +4,7 @@ use super::theme::{bold, card, icon_btn, pal};
 use super::{App, Side, Tab, Want};
 use crate::commands::{ClipPatch, Command, Edge};
 use crate::derive::Kind;
-use crate::export::SIZES;
+use crate::export::sizes;
 use crate::model::*;
 use crate::sistem;
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Rect, RichText, Sense, pos2, vec2};
@@ -150,13 +150,13 @@ impl App {
                 if ui.add(egui::Button::new(bold("Ekspor").size(15.0).color(c.on_accent)).fill(c.accent).corner_radius(8).min_size(vec2(70.0, 34.0))).clicked() {
                     self.open_export();
                 }
-                let now = SIZES.iter().find(|s| s.0 == self.export.short).map_or("1080p", |s| s.1);
+                let now = sizes().iter().find(|s| s.0 == self.export.short).map_or("720p", |s| s.1);
                 let m = ui.menu_button(bold(format!("{now} {}", ic::CARET_DOWN)), |ui| {
                     ui.set_min_width(250.0);
                     ui.label(RichText::new("Resolusi").color(c.dim).small());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for (s, l) in SIZES {
+                        for &(s, l) in sizes() {
                             ui.selectable_value(&mut self.export.short, s, l);
                         }
                     });

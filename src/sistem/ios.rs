@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn cancut_ios_fullscreen(on: c_int, wide: c_int);
     fn cancut_ios_log(text: *const c_char);
     fn cancut_ios_alert(text: *const c_char);
+    fn cancut_ios_save_to_photos(path: *const c_char, is_video: c_int, err_buf: *mut c_char, err_cap: usize) -> c_int;
 }
 
 static KABAR: Mutex<Vec<(String, String)>> = Mutex::new(vec![]);
@@ -169,8 +170,34 @@ pub fn save_as(name: &str, _: &str, _: &str, _: Option<&Path>) -> Option<PathBuf
     std::fs::create_dir_all(&d).ok()?;
     Some(d.join(name))
 }
-/// Tahap 1A: simpan di Documents/keluaran (terlihat di Files). Tahap 1C: simpan ke Photos.
+/// Simpan video/gambar ke Apple Photos (`PHAccessLevelAddOnly`), lalu simpan salinan terakhir di cache
+/// agar tombol "Buka / Bagikan" tetap bekerja. File non-media (SRT/TXT/proyek) ditaruh di Documents/keluaran.
 pub fn publish(p: &Path) -> Result<String> {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let is_video = matches!(ext.as_str(), "mp4" | "mov" | "m4v");
+    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "heic" | "webp");
+    if is_video || is_image {
+        let cp = cstr(&p.to_string_lossy());
+        let mut err = [0u8; 512];
+        let ok = unsafe { cancut_ios_save_to_photos(cp.as_ptr(), is_video as c_int, err.as_mut_ptr().cast(), err.len()) };
+        if ok == 0 {
+            let n = err.iter().position(|&b| b == 0).unwrap_or(err.len());
+            let msg = String::from_utf8_lossy(&err[..n]);
+            bail!("{}", if msg.trim().is_empty() { "Gagal menyimpan ke Apple Photos" } else { msg.as_ref() });
+        }
+        // Simpan satu hasil terakhir di Caches/CanCut/hasil untuk tombol Bagikan/Buka.
+        let dir = cache_dir().join("hasil");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let dst = dir.join(p.file_name().unwrap_or_default());
+        if p != dst {
+            if std::fs::rename(p, &dst).is_err() {
+                std::fs::copy(p, &dst)?;
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        return Ok(dst.to_string_lossy().into_owned());
+    }
     let dir = data_dir().join("keluaran");
     std::fs::create_dir_all(&dir)?;
     let name = p.file_name().unwrap_or_default();

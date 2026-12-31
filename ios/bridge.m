@@ -320,9 +320,25 @@ void cancut_ios_copy(const char *text) {
     });
 }
 
+static UIBackgroundTaskIdentifier g_bg_task = UIBackgroundTaskInvalid;
+
 void cancut_ios_busy(int on) {
     run_main(^{
-        [UIApplication sharedApplication].idleTimerDisabled = (on != 0);
+        UIApplication *app = [UIApplication sharedApplication];
+        app.idleTimerDisabled = (on != 0);
+        if (on) {
+            if (g_bg_task == UIBackgroundTaskInvalid) {
+                g_bg_task = [app beginBackgroundTaskWithName:@"CanCutExport" expirationHandler:^{
+                    if (g_bg_task != UIBackgroundTaskInvalid) {
+                        [app endBackgroundTask:g_bg_task];
+                        g_bg_task = UIBackgroundTaskInvalid;
+                    }
+                }];
+            }
+        } else if (g_bg_task != UIBackgroundTaskInvalid) {
+            [app endBackgroundTask:g_bg_task];
+            g_bg_task = UIBackgroundTaskInvalid;
+        }
     });
 }
 

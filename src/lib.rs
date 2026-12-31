@@ -8,6 +8,8 @@ pub mod commands;
 pub mod compositor;
 pub mod derive;
 pub mod export;
+#[cfg(target_os = "ios")]
+pub mod export_ios;
 pub mod figure;
 pub mod llm;
 pub mod look;

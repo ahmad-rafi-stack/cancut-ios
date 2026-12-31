@@ -157,6 +157,7 @@ def main():
         ROOT / "ios/main.m",
         ROOT / "ios/bridge.m",
         ROOT / "ios/media.m",
+        ROOT / "ios/export.m",
         lib_a,
         "-lc++",
         "-lz",

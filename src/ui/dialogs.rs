@@ -1,7 +1,7 @@
 //! Dialog ekspor dan pengaturan.
 use super::App;
 use super::theme::{bold, modal, pal};
-use crate::export::{Codec, Engine, Progress, SIZES, Settings, canvas, engines, estimate_bytes, free_bytes, human, recommended_kbps, run, run_audio};
+use crate::export::{Codec, Engine, Progress, Settings, canvas, engines, estimate_bytes, free_bytes, human, recommended_kbps, run_audio, run_with, sizes};
 use crate::model::*;
 use crate::ubah::Format;
 use eframe::egui::{self, RichText, vec2};
@@ -52,7 +52,9 @@ pub struct ExportUi {
 }
 impl Default for ExportUi {
     fn default() -> Self {
-        ExportUi { open: false, short: 1080, fps: 30, codec: Codec::H264, engine: None, kbps: 12000, custom: false, path: PathBuf::new(), mov: false, video: true, sound: None, sound_kbps: 256, captions: None, found: Default::default(), run: None }
+        let short = if cfg!(target_os = "ios") { 720 } else { 1080 };
+        let kbps = recommended_kbps(short, 30, Codec::H264);
+        ExportUi { open: false, short, fps: 30, codec: Codec::H264, engine: None, kbps, custom: false, path: PathBuf::new(), mov: false, video: true, sound: None, sound_kbps: 256, captions: None, found: Default::default(), run: None }
     }
 }
 impl ExportUi {
@@ -97,7 +99,8 @@ fn beside(p: &std::path::Path, ext: &str) -> PathBuf {
     unique(p.parent().unwrap_or(p), &p.file_stem().unwrap_or_default().to_string_lossy(), ext)
 }
 /// Kerjakan pilihan satu per satu; yang cepat lebih dulu supaya sudah aman bila videonya dibatalkan.
-fn produce(p: &Project, lib: &Arc<crate::media::Library>, s: Option<&Settings>, sound: Option<(PathBuf, Format, u32)>, captions: Option<PathBuf>, pr: &Progress, done: &mut Vec<Out>) -> anyhow::Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn produce(p: &Project, lib: &Arc<crate::media::Library>, s: Option<&Settings>, sound: Option<(PathBuf, Format, u32)>, captions: Option<PathBuf>, pr: &Progress, done: &mut Vec<Out>, gpu: Option<(eframe::wgpu::Device, eframe::wgpu::Queue)>) -> anyhow::Result<()> {
     let small = |b: u64| if b < 1_000_000 { format!("{} KB", b.div_ceil(1000)) } else { human(b) };
     if let Some(f) = captions {
         std::fs::create_dir_all(f.parent().unwrap_or(&f))?;
@@ -110,7 +113,7 @@ fn produce(p: &Project, lib: &Arc<crate::media::Library>, s: Option<&Settings>, 
         done.push(Out { path: crate::sistem::publish(&f)?, about: format!("{} · {}", format.label(), small(r.bytes)), notes: r.notes, video: false });
     }
     if let Some(s) = s {
-        let r = run(p, lib, s, pr)?;
+        let r = run_with(p, lib, s, pr, gpu)?;
         let about = format!("{}x{} · {} frame · {} · {} · {:.0} detik", r.size.0, r.size.1, r.frames, human(r.bytes), r.engine.label(), r.seconds);
         done.push(Out { path: crate::sistem::publish(&r.path)?, about, notes: r.notes, video: true });
     }
@@ -176,7 +179,11 @@ impl App {
                 };
                 for f in &o.done {
                     ui.label(bold(format!("{} {} siap", ic::CHECK_CIRCLE, if f.video { "Video" } else { "File" })).color(c.ok).size(16.0));
-                    ui.label(&f.path);
+                    if cfg!(target_os = "ios") && f.video {
+                        ui.label("Tersimpan di Apple Photos");
+                    } else {
+                        ui.label(&f.path);
+                    }
                     ui.label(RichText::new(&f.about).color(c.dim));
                     for n in &f.notes {
                         ui.label(RichText::new(n).color(c.dim).small());
@@ -232,14 +239,21 @@ impl App {
                         ui.label("Resolusi");
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            for (s, l) in SIZES {
+                            for &(s, l) in sizes() {
                                 ui.selectable_value(&mut x.short, s, l);
                             }
                         });
                         ui.end_row();
                         ui.label("");
                         let (w, h) = canvas(&self.p, x.short);
-                        ui.label(RichText::new(format!("{w} x {h} piksel{}", if x.short > 2160 { ". 8K perlu waktu lama dan perangkat kuat." } else { "" })).color(c.dim).small());
+                        let note = if x.short > 2160 {
+                            ". 8K perlu waktu lama dan perangkat kuat."
+                        } else if cfg!(target_os = "ios") && x.short > 1080 {
+                            ". Di iPhone RAM 3 GB, disarankan 720p atau 1080p."
+                        } else {
+                            ""
+                        };
+                        ui.label(RichText::new(format!("{w} x {h} piksel{note}")).color(c.dim).small());
                         ui.end_row();
                         ui.label("FPS");
                         ui.horizontal(|ui| {
@@ -261,7 +275,11 @@ impl App {
                         ui.label("Codec");
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut x.codec, Codec::H264, "H.264").on_hover_text("Paling cocok untuk semua perangkat");
-                            ui.selectable_value(&mut x.codec, Codec::Hevc, "HEVC (H.265)").on_hover_text("File lebih kecil, butuh perangkat yang lebih baru");
+                            if !cfg!(target_os = "ios") {
+                                ui.selectable_value(&mut x.codec, Codec::Hevc, "HEVC (H.265)").on_hover_text("File lebih kecil, butuh perangkat yang lebih baru");
+                            } else {
+                                x.codec = Codec::H264;
+                            }
                         });
                         ui.end_row();
                         ui.label("Pengolah");
@@ -290,24 +308,28 @@ impl App {
                         ui.end_row();
                     });
                 }
-                ui.separator();
-                let mut on = x.sound.is_some();
-                if ui.checkbox(&mut on, bold("Ekspor suara")).on_hover_text("File suara terpisah, tanpa gambar").changed() {
-                    x.sound = on.then_some(Format::Mp3).filter(|f| crate::ubah::usable().contains(f)).or(on.then_some(Format::M4a));
-                }
-                if let Some(f) = &mut x.sound {
-                    ui.horizontal_wrapped(|ui| {
-                        for v in crate::ubah::usable().iter().filter(|v| !v.picture()) {
-                            ui.selectable_value(f, *v, v.label());
-                        }
-                        if matches!(f, Format::Mp3 | Format::M4a) {
-                            egui::ComboBox::from_id_salt("mutu-suara").width(90.0).selected_text(format!("{} kbps", x.sound_kbps)).show_ui(ui, |ui| {
-                                for k in [128, 192, 256, 320] {
-                                    ui.selectable_value(&mut x.sound_kbps, k, format!("{k} kbps"));
-                                }
-                            });
-                        }
-                    });
+                if !cfg!(target_os = "ios") {
+                    ui.separator();
+                    let mut on = x.sound.is_some();
+                    if ui.checkbox(&mut on, bold("Ekspor suara")).on_hover_text("File suara terpisah, tanpa gambar").changed() {
+                        x.sound = on.then_some(Format::Mp3).filter(|f| crate::ubah::usable().contains(f)).or(on.then_some(Format::M4a));
+                    }
+                    if let Some(f) = &mut x.sound {
+                        ui.horizontal_wrapped(|ui| {
+                            for v in crate::ubah::usable().iter().filter(|v| !v.picture()) {
+                                ui.selectable_value(f, *v, v.label());
+                            }
+                            if matches!(f, Format::Mp3 | Format::M4a) {
+                                egui::ComboBox::from_id_salt("mutu-suara").width(90.0).selected_text(format!("{} kbps", x.sound_kbps)).show_ui(ui, |ui| {
+                                    for k in [128, 192, 256, 320] {
+                                        ui.selectable_value(&mut x.sound_kbps, k, format!("{k} kbps"));
+                                    }
+                                });
+                            }
+                        });
+                    }
+                } else {
+                    x.sound = None;
                 }
                 ui.separator();
                 let mut on = x.captions.is_some();
@@ -352,13 +374,14 @@ impl App {
                     let (p, lib, s) = (self.p.clone(), self.lib.clone(), x.video.then(|| x.settings()));
                     let sound = x.sound.map(|f| (beside(&x.path, f.ext()), f, x.sound_kbps));
                     let captions = x.captions.map(|e| beside(&x.path, e));
+                    let gpu = if cfg!(target_os = "ios") { self.preview.as_ref().map(|pv| pv.gpu()) } else { None };
                     let r = Running { progress: Default::default(), started: Instant::now(), result: Default::default() };
                     let (pr, res) = (r.progress.clone(), r.result.clone());
                     x.run = Some(r);
                     std::thread::spawn(move || {
                         crate::sistem::busy(true);
                         let mut done = vec![];
-                        let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| produce(&p, &lib, s.as_ref(), sound, captions, &pr, &mut done))).unwrap_or_else(|_| Err(anyhow::anyhow!("Terjadi galat di dalam program")));
+                        let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| produce(&p, &lib, s.as_ref(), sound, captions, &pr, &mut done, gpu))).unwrap_or_else(|_| Err(anyhow::anyhow!("Terjadi galat di dalam program")));
                         crate::sistem::busy(false);
                         *res.lock().unwrap() = Some(Outcome { done, error: v.err().map(|e| format!("{e:#}")) });
                         lib.ping();

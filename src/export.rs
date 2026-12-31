@@ -1,17 +1,23 @@
 //! Ekspor: dekode sumber asli, gabung di GPU, kodekan dengan NVENC/AMF/CPU.
 use crate::audio::Mixer;
+#[cfg(not(target_os = "ios"))]
 use crate::compositor::{Compositor, Group, Item, Nv12, Tex, align, new_texture};
+#[cfg(target_os = "ios")]
+use crate::compositor::{Compositor, Group, Item, Tex};
 #[cfg(not(target_os = "ios"))]
 use crate::media::{Frame, Library, Running, spawn, tail, tool, video_filter};
 #[cfg(target_os = "ios")]
-use crate::media::{Frame, Library, Running, tail};
+use crate::media::{Frame, Library};
 use crate::model::*;
 use crate::scene::{Layer, Source, evaluate, fitted};
 use crate::text::TextRenderer;
 use anyhow::{Context, Result, anyhow, bail};
 use eframe::wgpu;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "ios"))]
 use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "ios")]
+use std::collections::HashMap;
 #[cfg(not(target_os = "ios"))]
 use std::io::{Read, Write};
 #[cfg(target_os = "ios")]
@@ -22,13 +28,14 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 #[cfg(not(target_os = "ios"))]
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-#[cfg(target_os = "ios")]
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 #[cfg(not(target_os = "ios"))]
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(target_os = "ios")]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "ios"))]
 use std::time::{Duration, Instant};
+#[cfg(target_os = "ios")]
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Codec {
@@ -61,6 +68,7 @@ impl Engine {
             Engine::Cpu => "Prosesor (CPU)",
         }
     }
+    #[cfg(not(target_os = "ios"))]
     fn encoder(self, c: Codec) -> &'static str {
         match (self, c) {
             (Engine::Nvenc, Codec::H264) => "h264_nvenc",
@@ -77,8 +85,12 @@ impl Engine {
     }
 }
 
-/// Sisi pendek: 480p sampai 8K.
+/// Sisi pendek: 480p sampai 8K (di iOS dibatasi maks 4K, 8K disembunyikan untuk RAM 3 GB).
 pub const SIZES: [(u32, &str); 6] = [(480, "480p"), (720, "720p"), (1080, "1080p"), (1440, "2K"), (2160, "4K"), (4320, "8K")];
+/// Daftar resolusi yang ditampilkan di antarmuka perangkat ini.
+pub fn sizes() -> &'static [(u32, &str)] {
+    if cfg!(target_os = "ios") { &SIZES[..5] } else { &SIZES }
+}
 /// Ukuran gambar hasil ekspor.
 pub fn canvas(p: &Project, short: u32) -> (u32, u32) {
     let (w, h) = p.ratio.size(short);
@@ -149,6 +161,7 @@ pub fn engines(codec: Codec) -> Vec<Engine> {
 }
 
 /// Tunggu program selesai dengan baik; yang macet dihentikan.
+#[cfg(not(target_os = "ios"))]
 fn ended(c: &mut std::process::Child, limit: Duration) -> bool {
     let t = Instant::now();
     loop {
@@ -176,10 +189,10 @@ impl Progress {
         let t = self.total.load(Relaxed);
         if t == 0 { 0.0 } else { self.done.load(Relaxed) as f32 / t as f32 }
     }
-    fn stage(&self, s: impl Into<String>) {
+    pub(crate) fn stage(&self, s: impl Into<String>) {
         *self.stage.lock().unwrap() = s.into();
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if self.cancel.load(Relaxed) {
             bail!("Ekspor dibatalkan");
         }
@@ -200,6 +213,10 @@ pub struct Report {
 
 // ---------- Dekoder ----------
 
+#[cfg(target_os = "ios")]
+type Decoder = crate::export_ios::IosDecoder;
+
+#[cfg(not(target_os = "ios"))]
 struct Decoder {
     run: Running,
     rx: Receiver<Vec<u8>>,
@@ -211,17 +228,12 @@ struct Decoder {
     cur: Option<Arc<Nv12>>,
     ended: bool,
 }
+#[cfg(not(target_os = "ios"))]
 static NV_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(target_os = "ios"))]
 impl Decoder {
     fn start(m: &Media, from: Ticks, w: u32, h: u32) -> Result<Decoder> {
-        #[cfg(target_os = "ios")]
-        {
-            let _ = (m, from, w, h);
-            bail!("Dekoder video ekspor AVFoundation akan diaktifkan di Tahap 1C");
-        }
-        #[cfg(not(target_os = "ios"))]
-        {
         let fps = m.fps.clamp(1.0, 240.0);
         let first = ((secs(from) * fps + 1e-3).floor() as usize).min(((secs(m.duration) * fps) as usize).saturating_sub(1));
         let mut c = tool("ffmpeg")?;
@@ -247,7 +259,6 @@ impl Decoder {
             }
         });
         Ok(Decoder { run, rx, back, fps, w, h, next: first, cur: None, ended: false })
-        }
     }
     fn frame(&mut self, t: Ticks, name: &str) -> Result<Arc<Nv12>> {
         let want = (secs(t.max(0)) * self.fps + 1e-3).floor() as usize;
@@ -272,6 +283,7 @@ impl Decoder {
         self.cur.clone().ok_or_else(|| anyhow!("{name} tidak bisa dibaca"))
     }
 }
+#[cfg(not(target_os = "ios"))]
 impl Drop for Decoder {
     fn drop(&mut self) {
         let _ = self.run.child.kill();
@@ -454,6 +466,11 @@ pub fn ensure_effects(p: &Project, lib: &Arc<Library>, cancel: &AtomicBool) -> R
 }
 
 pub fn run(p: &Project, lib: &Arc<Library>, s: &Settings, pr: &Progress) -> Result<Report> {
+    run_with(p, lib, s, pr, None)
+}
+
+/// Seperti `run`, dengan opsi memakai ulang `wgpu::Device` yang sudah aktif (krusial di iOS RAM 3 GB).
+pub fn run_with(p: &Project, lib: &Arc<Library>, s: &Settings, pr: &Progress, gpu: Option<(wgpu::Device, wgpu::Queue)>) -> Result<Report> {
     let started = Instant::now();
     let dur = p.duration();
     if dur == 0 {
@@ -488,6 +505,20 @@ pub fn run(p: &Project, lib: &Arc<Library>, s: &Settings, pr: &Progress) -> Resu
     let _clean = Cleanup(vec![wav.clone(), part.clone(), part.with_extension("ts")]);
     write_mix(p, lib, &wav, (frames as i128 * SAMPLE_RATE as i128 / s.fps as i128) as i64, pr)?;
 
+    #[cfg(target_os = "ios")]
+    {
+        pr.done.store(0, Relaxed);
+        pr.total.store(frames, Relaxed);
+        pr.stage(format!("Mengekspor dengan {}", Engine::VideoToolbox.label()));
+        let size = crate::export_ios::encode_ios(p, lib, s, &wav, &part, frames, pr, gpu)?;
+        std::fs::rename(&part, &s.path).context("Hasil ekspor tidak bisa disimpan.")?;
+        let bytes = s.path.metadata().map_or(0, |m| m.len());
+        return Ok(Report { path: s.path.clone(), engine: Engine::VideoToolbox, frames, size, bytes, seconds: started.elapsed().as_secs_f64(), notes: vec![] });
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+    let _ = gpu;
     let avail = engines(s.codec);
     let mut order: Vec<Engine> = s.engine.into_iter().collect();
     order.extend(avail.iter().filter(|e| s.engine != Some(**e)));
@@ -518,6 +549,7 @@ pub fn run(p: &Project, lib: &Arc<Library>, s: &Settings, pr: &Progress) -> Resu
         }
     }
     bail!("Semua encoder gagal. {}", notes.join("; "))
+    }
 }
 
 pub fn human(b: u64) -> String {
@@ -612,17 +644,20 @@ fn write_mix(p: &Project, lib: &Arc<Library>, out: &Path, samples: i64, pr: &Pro
     Ok(())
 }
 
+#[cfg(not(target_os = "ios"))]
 enum Fail {
     /// Encoder ini tidak jalan: coba yang berikutnya.
     Encoder(String),
     Fatal(anyhow::Error),
 }
+#[cfg(not(target_os = "ios"))]
 impl From<anyhow::Error> for Fail {
     fn from(e: anyhow::Error) -> Self {
         Fail::Fatal(e)
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn encoder_args(e: Engine, s: &Settings) -> Vec<String> {
     let k = |v: u32| format!("{v}k");
     let b = s.video_kbps;
@@ -644,14 +679,8 @@ fn encoder_args(e: Engine, s: &Settings) -> Vec<String> {
     a
 }
 
+#[cfg(not(target_os = "ios"))]
 fn encode(p: &Project, lib: &Arc<Library>, s: &Settings, e: Engine, wav: &Path, part: &Path, frames: u64, pr: &Progress) -> Result<(u32, u32), Fail> {
-    #[cfg(target_os = "ios")]
-    {
-        let _ = (p, lib, s, e, wav, part, frames, pr);
-        return Err(Fail::Fatal(anyhow!("Ekspor H.264 VideoToolbox akan diaktifkan di Tahap 1C")));
-    }
-    #[cfg(not(target_os = "ios"))]
-    {
     let (w, h) = canvas(p, s.short);
     let mut c = tool("ffmpeg")?;
     c.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &format!("{w}x{h}"), "-framerate", &s.fps.to_string()]);
@@ -758,9 +787,9 @@ fn encode(p: &Project, lib: &Arc<Library>, s: &Settings, e: Engine, wav: &Path, 
         }
     }
     Ok((w, h))
-    }
 }
 
+#[cfg(not(target_os = "ios"))]
 enum Fed {
     All,
     /// Encoder menutup pipa lebih dulu.
@@ -770,6 +799,7 @@ enum Fed {
 }
 
 /// Gambar semua frame. `limit`: paling lama menunggu encoder menerima satu gambar.
+#[cfg(not(target_os = "ios"))]
 #[allow(clippy::too_many_arguments)]
 fn feed(p: &Project, lib: &Arc<Library>, (w, h): (u32, u32), s: &Settings, frames: u64, tx: SyncSender<Vec<u8>>, pool: &Receiver<Vec<u8>>, pr: &Progress, limit: Option<Duration>) -> Result<Fed> {
     use wgpu::{BufferUsages as B, TextureFormat as F, TextureUsages as U};

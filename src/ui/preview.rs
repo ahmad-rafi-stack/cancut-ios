@@ -70,6 +70,10 @@ impl Preview {
         super::pohon::trees();
         Preview { comp, rs: rs.clone(), text: TextRenderer::new(), looks: Default::default(), rupa: Default::default(), target: None, boxes: vec![], drag: None, cards: HashMap::new(), beat: Default::default(), last: None }
     }
+    /// Pinjam device & queue wgpu yang sudah aktif agar ekspor di iOS tidak membuat GPU device kedua.
+    pub fn gpu(&self) -> (wgpu::Device, wgpu::Queue) {
+        (self.rs.device.clone(), self.rs.queue.clone())
+    }
     pub(crate) fn ready(&self) -> bool {
         self.comp.ready() && super::pohon::trees().is_some()
     }

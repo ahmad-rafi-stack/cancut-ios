@@ -330,12 +330,21 @@ impl App {
     }
     pub fn save_still_to(&mut self, f: PathBuf) {
         let (p, at) = (self.p.clone(), self.playhead.min(self.p.duration() - 1));
+        let gpu = if cfg!(target_os = "ios") { self.preview.as_ref().map(|pv| pv.gpu()) } else { None };
         self.background(
             "Menyimpan gambar".into(),
             move |l, j| {
                 crate::export::ensure_effects(&p, l, &j.cancel)?;
                 let (w, h) = crate::export::canvas(&p, 1080);
-                let b = crate::export::Renderer::new(&p, l, w, h)?.still(at)?;
+                let mut r = match gpu {
+                    Some((dev, q)) => {
+                        let mut comp = crate::compositor::Compositor::new(dev, q);
+                        comp.wait = true;
+                        crate::export::Renderer::with(&p, l, w, h, comp)
+                    }
+                    None => crate::export::Renderer::new(&p, l, w, h)?,
+                };
+                let b = r.still(at)?;
                 image::RgbaImage::from_raw(w, h, b).ok_or_else(|| anyhow::anyhow!("Gambar kosong"))?.save(&f)?;
                 crate::sistem::publish(&f)?;
                 Ok(())
