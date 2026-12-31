@@ -88,7 +88,7 @@ impl Engine {
 /// Sisi pendek: 480p sampai 8K (di iOS dibatasi maks 4K, 8K disembunyikan untuk RAM 3 GB).
 pub const SIZES: [(u32, &str); 6] = [(480, "480p"), (720, "720p"), (1080, "1080p"), (1440, "2K"), (2160, "4K"), (4320, "8K")];
 /// Daftar resolusi yang ditampilkan di antarmuka perangkat ini.
-pub fn sizes() -> &'static [(u32, &str)] {
+pub fn sizes() -> &'static [(u32, &'static str)] {
     if cfg!(target_os = "ios") { &SIZES[..5] } else { &SIZES }
 }
 /// Ukuran gambar hasil ekspor.
