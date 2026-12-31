@@ -248,7 +248,7 @@ void cancut_ios_decoder_close(void *handle) {
 }
 @end
 
-void *cancut_ios_writer_open(const char *out_path, int is_mov, uint32_t w, uint32_t h, uint32_t fps, uint32_t video_kbps, uint32_t audio_kbps, int is_hevc, char *err_buf, size_t err_cap) {
+void *cancut_ios_writer_open(const char *out_path, int is_mov, uint32_t w, uint32_t h, uint32_t fps, uint32_t video_kbps, uint32_t audio_kbps, int is_hevc, int has_audio, char *err_buf, size_t err_cap) {
     if (!out_path || w < 2 || h < 2 || fps == 0) {
         write_err(err_buf, err_cap, @"Argumen encoder tidak valid");
         return NULL;
@@ -303,46 +303,51 @@ void *cancut_ios_writer_open(const char *out_path, int is_mov, uint32_t w, uint3
         }
         [writer addInput:vIn];
 
-        // --- Input Audio (AAC 48 kHz Stereo) ---
-        AudioChannelLayout acl;
-        memset(&acl, 0, sizeof(acl));
-        acl.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
-        NSDictionary *audioSettings = @{
-            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: @48000,
-            AVNumberOfChannelsKey: @2,
-            AVEncoderBitRateKey: @((NSInteger)audio_kbps * 1000),
-            AVChannelLayoutKey: [NSData dataWithBytes:&acl length:sizeof(acl)],
-        };
-        AVAssetWriterInput *aIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audioSettings];
-        aIn.expectsMediaDataInRealTime = NO;
-        if (![writer canAddInput:aIn]) {
-            write_err(err_buf, err_cap, @"Encoder audio AAC tidak didukung");
-            return NULL;
-        }
-        [writer addInput:aIn];
-
-        // Deskripsi format PCM sumber: 48 kHz, stereo, s16le interleaved.
-        AudioStreamBasicDescription asbd;
-        memset(&asbd, 0, sizeof(asbd));
-        asbd.mSampleRate = 48000.0;
-        asbd.mFormatID = kAudioFormatLinearPCM;
-        asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-        asbd.mBytesPerPacket = 4;
-        asbd.mFramesPerPacket = 1;
-        asbd.mBytesPerFrame = 4;
-        asbd.mChannelsPerFrame = 2;
-        asbd.mBitsPerChannel = 16;
-
+        // --- Input Audio (AAC 48 kHz Stereo, opsional bila proyek tanpa audio) ---
+        AVAssetWriterInput *aIn = nil;
         CMAudioFormatDescriptionRef audioFmt = NULL;
-        OSStatus st = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, sizeof(acl), &acl, 0, NULL, NULL, &audioFmt);
-        if (st != noErr || !audioFmt) {
-            write_err(err_buf, err_cap, @"Gagal menyiapkan format audio PCM");
-            return NULL;
+        if (has_audio) {
+            AudioChannelLayout acl;
+            memset(&acl, 0, sizeof(acl));
+            acl.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+            NSDictionary *audioSettings = @{
+                AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: @48000,
+                AVNumberOfChannelsKey: @2,
+                AVEncoderBitRateKey: @((NSInteger)audio_kbps * 1000),
+                AVChannelLayoutKey: [NSData dataWithBytes:&acl length:sizeof(acl)],
+            };
+            aIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audioSettings];
+            aIn.expectsMediaDataInRealTime = NO;
+            if (![writer canAddInput:aIn]) {
+                write_err(err_buf, err_cap, @"Encoder audio AAC tidak didukung");
+                return NULL;
+            }
+            [writer addInput:aIn];
+
+            // Deskripsi format PCM sumber: 48 kHz, stereo, s16le interleaved.
+            AudioStreamBasicDescription asbd;
+            memset(&asbd, 0, sizeof(asbd));
+            asbd.mSampleRate = 48000.0;
+            asbd.mFormatID = kAudioFormatLinearPCM;
+            asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+            asbd.mBytesPerPacket = 4;
+            asbd.mFramesPerPacket = 1;
+            asbd.mBytesPerFrame = 4;
+            asbd.mChannelsPerFrame = 2;
+            asbd.mBitsPerChannel = 16;
+
+            OSStatus st = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, sizeof(acl), &acl, 0, NULL, NULL, &audioFmt);
+            if (st != noErr || !audioFmt) {
+                write_err(err_buf, err_cap, @"Gagal menyiapkan format audio PCM");
+                return NULL;
+            }
         }
 
         if (![writer startWriting]) {
-            CFRelease(audioFmt);
+            if (audioFmt) {
+                CFRelease(audioFmt);
+            }
             write_err(err_buf, err_cap, writer.error.localizedDescription ?: @"Gagal memulai penulisan video");
             return NULL;
         }
@@ -357,14 +362,16 @@ void *cancut_ios_writer_open(const char *out_path, int is_mov, uint32_t w, uint3
         obj.width = w;
         obj.height = h;
         obj.fps = fps;
+        obj.audioFinished = !has_audio;
         return (__bridge_retained void *)obj;
     }
 }
 
+/// Non-blocking: 1 = frame terkirim, 0 = encoder belum siap (backpressure), -1 = galat.
 int cancut_ios_writer_video(void *handle, uint64_t frame_idx, const uint8_t *nv12, size_t len, char *err_buf, size_t err_cap) {
     if (!handle || !nv12) {
         write_err(err_buf, err_cap, @"Argumen frame video tidak valid");
-        return 0;
+        return -1;
     }
     CanCutIosWriterObj *obj = (__bridge CanCutIosWriterObj *)handle;
     uint32_t w = obj.width;
@@ -372,33 +379,27 @@ int cancut_ios_writer_video(void *handle, uint64_t frame_idx, const uint8_t *nv1
     size_t need = (size_t)w * (size_t)h * 3 / 2;
     if (len < need) {
         write_err(err_buf, err_cap, @"Ukuran data NV12 tidak sesuai");
-        return 0;
+        return -1;
     }
-
-    int waited = 0;
-    while (!obj.videoInput.isReadyForMoreMediaData) {
-        if (obj.writer.status != AVAssetWriterStatusWriting) {
-            write_err(err_buf, err_cap, obj.writer.error.localizedDescription ?: @"Encoder video berhenti");
-            return 0;
-        }
-        usleep(2000);
-        if (++waited > 10000) {
-            write_err(err_buf, err_cap, @"Encoder video terlalu lama merespons");
-            return 0;
-        }
+    if (obj.writer.status != AVAssetWriterStatusWriting) {
+        write_err(err_buf, err_cap, obj.writer.error.localizedDescription ?: @"Encoder video berhenti");
+        return -1;
+    }
+    if (!obj.videoInput.isReadyForMoreMediaData) {
+        return 0;
     }
 
     @autoreleasepool {
         CVPixelBufferPoolRef pool = obj.adaptor.pixelBufferPool;
         if (!pool) {
             write_err(err_buf, err_cap, @"PixelBufferPool tidak tersedia");
-            return 0;
+            return -1;
         }
         CVPixelBufferRef pb = NULL;
         CVReturn cr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
         if (cr != kCVReturnSuccess || !pb) {
             write_err(err_buf, err_cap, @"Gagal mengalokasikan CVPixelBuffer");
-            return 0;
+            return -1;
         }
 
         CVPixelBufferLockBaseAddress(pb, 0);
@@ -432,29 +433,27 @@ int cancut_ios_writer_video(void *handle, uint64_t frame_idx, const uint8_t *nv1
         CVPixelBufferRelease(pb);
         if (!ok) {
             write_err(err_buf, err_cap, obj.writer.error.localizedDescription ?: @"Gagal mengirim frame video ke VideoToolbox");
-            return 0;
+            return -1;
         }
         return 1;
     }
 }
 
+/// Non-blocking: 1 = audio terkirim, 0 = encoder audio belum siap, -1 = galat.
 int cancut_ios_writer_audio(void *handle, int64_t sample_offset, const int16_t *pcm, uint32_t num_frames, char *err_buf, size_t err_cap) {
     if (!handle || !pcm || num_frames == 0) {
         return 1;
     }
     CanCutIosWriterObj *obj = (__bridge CanCutIosWriterObj *)handle;
-
-    int waited = 0;
-    while (!obj.audioInput.isReadyForMoreMediaData) {
-        if (obj.writer.status != AVAssetWriterStatusWriting) {
-            write_err(err_buf, err_cap, obj.writer.error.localizedDescription ?: @"Encoder audio berhenti");
-            return 0;
-        }
-        usleep(2000);
-        if (++waited > 10000) {
-            write_err(err_buf, err_cap, @"Encoder audio terlalu lama merespons");
-            return 0;
-        }
+    if (!obj.audioInput || obj.audioFinished) {
+        return 1;
+    }
+    if (obj.writer.status != AVAssetWriterStatusWriting) {
+        write_err(err_buf, err_cap, obj.writer.error.localizedDescription ?: @"Encoder audio berhenti");
+        return -1;
+    }
+    if (!obj.audioInput.isReadyForMoreMediaData) {
+        return 0;
     }
 
     @autoreleasepool {
@@ -463,13 +462,13 @@ int cancut_ios_writer_audio(void *handle, int64_t sample_offset, const int16_t *
         OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, bytes, kCFAllocatorDefault, NULL, 0, bytes, 0, &block);
         if (st != kCMBlockBufferNoErr || !block) {
             write_err(err_buf, err_cap, @"Gagal mengalokasikan blok audio");
-            return 0;
+            return -1;
         }
         st = CMBlockBufferReplaceDataBytes(pcm, block, 0, bytes);
         if (st != kCMBlockBufferNoErr) {
             CFRelease(block);
             write_err(err_buf, err_cap, @"Gagal menyalin sampel audio");
-            return 0;
+            return -1;
         }
 
         CMTime pts = CMTimeMake(sample_offset, 48000);
@@ -478,16 +477,38 @@ int cancut_ios_writer_audio(void *handle, int64_t sample_offset, const int16_t *
         CFRelease(block);
         if (st != noErr || !sb) {
             write_err(err_buf, err_cap, @"Gagal membuat CMSampleBuffer audio");
-            return 0;
+            return -1;
         }
 
         BOOL ok = [obj.audioInput appendSampleBuffer:sb];
         CFRelease(sb);
         if (!ok) {
             write_err(err_buf, err_cap, obj.writer.error.localizedDescription ?: @"Gagal menulis audio AAC");
-            return 0;
+            return -1;
         }
         return 1;
+    }
+}
+
+void cancut_ios_writer_mark_video_done(void *handle) {
+    if (!handle) {
+        return;
+    }
+    CanCutIosWriterObj *obj = (__bridge CanCutIosWriterObj *)handle;
+    if (obj.videoInput && !obj.videoFinished && obj.writer.status == AVAssetWriterStatusWriting) {
+        [obj.videoInput markAsFinished];
+        obj.videoFinished = YES;
+    }
+}
+
+void cancut_ios_writer_mark_audio_done(void *handle) {
+    if (!handle) {
+        return;
+    }
+    CanCutIosWriterObj *obj = (__bridge CanCutIosWriterObj *)handle;
+    if (obj.audioInput && !obj.audioFinished && obj.writer.status == AVAssetWriterStatusWriting) {
+        [obj.audioInput markAsFinished];
+        obj.audioFinished = YES;
     }
 }
 
@@ -501,11 +522,11 @@ int cancut_ios_writer_finish(void *handle, int cancel, char *err_buf, size_t err
             [obj.writer cancelWriting];
             return 1;
         }
-        if (!obj.videoFinished) {
+        if (obj.videoInput && !obj.videoFinished) {
             [obj.videoInput markAsFinished];
             obj.videoFinished = YES;
         }
-        if (!obj.audioFinished) {
+        if (obj.audioInput && !obj.audioFinished) {
             [obj.audioInput markAsFinished];
             obj.audioFinished = YES;
         }
