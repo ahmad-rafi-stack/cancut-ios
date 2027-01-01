@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://github.com/thumanggors/cancut/releases/latest"><img src="docs/gambar/logo-cancut.png" width="200" alt="CanCut logo"></a>
+<a href="https://github.com/thumanggors/cancut/releases/latest"><img src="docs/gambar/logo-cancut-kuning.png" width="200" alt="CanCut logo"></a>
 
 # CanCut
 
